@@ -6,6 +6,7 @@ import { logActivity } from "./audit";
 import {
   insertItemSchema,
   insertEmployeeSchema,
+  updateEmployeeProfileSchema,
   insertAllocationSchema,
   insertMaintenanceSchema,
   insertItemRequestSchema,
@@ -441,30 +442,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.post(
     "/api/employees",
     requirePermission("employees", "create"),
-    async (req, res) => {
-      const parsed = insertEmployeeSchema.safeParse(req.body);
-      if (!parsed.success) {
-        await logActivity({
-          userId: req.user!.id,
-          username: req.user!.username,
-          role: req.user!.role,
-          activity: "CREATE_EMPLOYEE",
-          description: `Gagal menambahkan data karyawan: data tidak valid`,
-          status: "FAILED",
-        });
-        return res.status(400).json(parsed.error);
-      }
-
-      const employee = await storage.createEmployee(parsed.data);
-      await logActivity({
-        userId: req.user!.id,
-        username: req.user!.username,
-        role: req.user!.role,
-        activity: "CREATE_EMPLOYEE",
-        description: `Menambahkan karyawan "${employee.name}" (Kode: ${employee.code}, Dept: ${employee.department})`,
-        status: "SUCCESS",
+    async (_req, res) => {
+      return res.status(403).json({
+        message:
+          "Penambahan karyawan manual dinonaktifkan. Data karyawan dibuat otomatis saat pengguna melakukan registrasi.",
       });
-      res.status(201).json(employee);
     },
   );
 
@@ -474,19 +456,89 @@ export async function registerRoutes(app: Express): Promise<Server> {
     async (req, res) => {
       const id = parseIdParam(req.params.id);
       if (!id) return res.status(400).json({ message: "ID karyawan tidak valid" });
+
       const existing = await storage.getEmployee(id);
       if (!existing) {
         return res.status(404).json({ message: "Karyawan tidak ditemukan" });
       }
-      const employee = await storage.updateEmployee(id, req.body);
+
+      const parsed = updateEmployeeProfileSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          message: parsed.error.errors[0]?.message || "Data karyawan tidak valid",
+        });
+      }
+
+      const { name, department, status } = parsed.data;
+
+      if (existing.userId) {
+        if (existing.userId === req.user!.id && status === "inactive") {
+          return res.status(400).json({
+            message: "Tidak dapat menonaktifkan akun diri sendiri.",
+          });
+        }
+
+        // Check username uniqueness if name changed
+        const linkedUser = await storage.getUser(existing.userId);
+        if (linkedUser && linkedUser.username !== name) {
+          const duplicate = await storage.getUserByUsername(name);
+          if (duplicate && duplicate.id !== existing.userId) {
+            return res.status(400).json({
+              message: `Username "${name}" sudah digunakan oleh pengguna lain.`,
+            });
+          }
+        }
+
+        // Synchronize name and activation status with Users table
+        if (linkedUser) {
+          await storage.updateUserProfile(existing.userId, {
+            username: name,
+            isActive: status === "active",
+          });
+          if (status === "inactive") {
+            await storage.invalidateUserSessions(existing.userId);
+          }
+        }
+      }
+
+      // Only update allowed fields: name, department, status (code & joinDate are immutable)
+      const employee = await storage.updateEmployee(id, {
+        name,
+        department,
+        status,
+      });
+
       await logActivity({
         userId: req.user!.id,
         username: req.user!.username,
         role: req.user!.role,
         activity: "UPDATE_EMPLOYEE",
-        description: `Mengubah data karyawan "${employee.name}" (Kode: ${employee.code}, Dept: ${employee.department})`,
+        description: `Memperbarui data karyawan "${employee.name}" (Kode: ${employee.code}, Dept: ${employee.department}, Status: ${employee.status === "active" ? "Active" : "Nonaktif"})`,
         status: "SUCCESS",
       });
+
+      if (existing.status !== status) {
+        if (status === "active") {
+          await logActivity({
+            userId: req.user!.id,
+            username: req.user!.username,
+            role: req.user!.role,
+            activity: "EMPLOYEE_ACTIVATED",
+            description: `Mengaktifkan akun karyawan "${employee.name}" (Kode: ${employee.code})`,
+            status: "SUCCESS",
+          });
+        } else {
+          await logActivity({
+            userId: req.user!.id,
+            username: req.user!.username,
+            role: req.user!.role,
+            activity: "EMPLOYEE_DEACTIVATED",
+            description: `Menonaktifkan akun karyawan "${employee.name}" (Kode: ${employee.code})`,
+            status: "SUCCESS",
+          });
+        }
+      }
+
       res.json(employee);
     },
   );
@@ -497,16 +549,32 @@ export async function registerRoutes(app: Express): Promise<Server> {
     async (req, res) => {
       const id = parseIdParam(req.params.id);
       if (!id) return res.status(400).json({ message: "ID karyawan tidak valid" });
+
       const existing = await storage.getEmployee(id);
+      if (!existing) {
+        return res.status(404).json({ message: "Karyawan tidak ditemukan" });
+      }
+
+      if (existing.userId && existing.userId === req.user!.id) {
+        return res.status(400).json({
+          message: "Tidak dapat menghapus akun diri sendiri.",
+        });
+      }
+
+      // Remove linked user account & active sessions safely without touching inventory/activity history
+      if (existing.userId) {
+        await storage.invalidateUserSessions(existing.userId);
+        await storage.deleteUser(existing.userId);
+      }
+
       await storage.deleteEmployee(id);
+
       await logActivity({
         userId: req.user!.id,
         username: req.user!.username,
         role: req.user!.role,
         activity: "DELETE_EMPLOYEE",
-        description: existing
-          ? `Menghapus karyawan "${existing.name}" (Kode: ${existing.code})`
-          : `Menghapus karyawan dengan ID: ${id}`,
+        description: `Menghapus data karyawan "${existing.name}" (Kode: ${existing.code}) beserta akses akunnya`,
         status: "SUCCESS",
       });
       res.sendStatus(204);

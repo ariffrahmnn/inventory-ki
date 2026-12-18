@@ -53,6 +53,12 @@ export interface IStorage {
     lockedUntil: Date | null,
   ): Promise<void>;
   updateUserRole(id: number, role: Role): Promise<SafeUser>;
+  updateUserProfile(
+    id: number,
+    data: { username?: string; isActive?: boolean },
+  ): Promise<SafeUser>;
+  deleteUser(id: number): Promise<void>;
+  invalidateUserSessions(userId: number): Promise<void>;
 
   // Item operations
   getItems(): Promise<Item[]>;
@@ -64,6 +70,8 @@ export interface IStorage {
   // Employee operations
   getEmployees(): Promise<Employee[]>;
   getEmployee(id: number): Promise<Employee | undefined>;
+  getEmployeeByUserId(userId: number): Promise<Employee | undefined>;
+  createEmployeeForUser(user: User): Promise<Employee>;
   createEmployee(employee: InsertEmployee): Promise<Employee>;
   updateEmployee(
     id: number,
@@ -190,6 +198,35 @@ export class DatabaseStorage implements IStorage {
     return safe;
   }
 
+  async updateUserProfile(
+    id: number,
+    data: { username?: string; isActive?: boolean },
+  ): Promise<SafeUser> {
+    const [updated] = await db
+      .update(users)
+      .set(data)
+      .where(eq(users.id, id))
+      .returning();
+    if (!updated) throw new Error("User not found");
+    const { password: _password, ...safe } = updated;
+    return safe;
+  }
+
+  async deleteUser(id: number): Promise<void> {
+    await db.delete(users).where(eq(users.id, id));
+  }
+
+  async invalidateUserSessions(userId: number): Promise<void> {
+    try {
+      await pool.query(
+        `DELETE FROM session WHERE (sess::jsonb -> 'passport' ->> 'user') = $1`,
+        [String(userId)],
+      );
+    } catch (err) {
+      console.error("[Session] Failed to invalidate user sessions:", err);
+    }
+  }
+
   // Item operations
   async getItems(): Promise<Item[]> {
     return await db.select().from(items);
@@ -230,6 +267,44 @@ export class DatabaseStorage implements IStorage {
       .from(employees)
       .where(eq(employees.id, id));
     return employee;
+  }
+
+  async getEmployeeByUserId(userId: number): Promise<Employee | undefined> {
+    const [employee] = await db
+      .select()
+      .from(employees)
+      .where(eq(employees.userId, userId));
+    return employee;
+  }
+
+  async createEmployeeForUser(user: User): Promise<Employee> {
+    // Prevent duplicate employee records for the same user account
+    const existing = await this.getEmployeeByUserId(user.id);
+    if (existing) return existing;
+
+    // Generate unique automatic employee code (e.g. EMP-0001)
+    let code = `EMP-${String(user.id).padStart(4, "0")}`;
+    const [codeConflict] = await db
+      .select()
+      .from(employees)
+      .where(eq(employees.code, code));
+    if (codeConflict) {
+      code = `EMP-${String(user.id).padStart(4, "0")}-${Date.now().toString().slice(-4)}`;
+    }
+
+    const [created] = await db
+      .insert(employees)
+      .values({
+        userId: user.id,
+        code,
+        name: user.username,
+        department: "-",
+        joinDate: new Date(),
+        status: user.isActive ? "active" : "inactive",
+      })
+      .returning();
+
+    return created;
   }
 
   async createEmployee(insertEmployee: InsertEmployee): Promise<Employee> {

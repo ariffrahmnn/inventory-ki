@@ -12,13 +12,19 @@ import {
   SESSION_TIMEOUT_NOTICE_KEY,
 } from "@/hooks/use-idle-timeout";
 
+type RegisterResponse = {
+  user: SafeUser;
+  pendingActivation?: boolean;
+  message?: string;
+};
+
 type AuthContextType = {
   user: SafeUser | null;
   isLoading: boolean;
   error: Error | null;
   loginMutation: UseMutationResult<SafeUser, Error, LoginData>;
   logoutMutation: UseMutationResult<void, Error, void>;
-  registerMutation: UseMutationResult<SafeUser, Error, RegisterUser>;
+  registerMutation: UseMutationResult<RegisterResponse, Error, RegisterUser>;
 };
 
 type LoginData = { username: string; password: string };
@@ -55,14 +61,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   });
 
   const registerMutation = useMutation({
-    mutationFn: async (credentials: RegisterUser) => {
+    mutationFn: async (credentials: RegisterUser): Promise<RegisterResponse> => {
       const res = await apiRequest("POST", "/api/register", credentials);
       return await res.json();
     },
-    onSuccess: (user: SafeUser) => {
-      sessionStorage.removeItem(SESSION_TIMEOUT_NOTICE_KEY);
-      queryClient.setQueryData(["/api/user"], user);
-      queryClient.invalidateQueries({ queryKey: ["/api/permissions/me"] });
+    onSuccess: (data: RegisterResponse) => {
+      if (data.pendingActivation) {
+        toast({
+          title: "Registrasi berhasil",
+          description:
+            data.message ||
+            "Akun Anda berstatus Nonaktif. Silakan tunggu Manager mengaktifkan akun Anda sebelum login.",
+        });
+      } else if (data.user) {
+        queryClient.setQueryData(["/api/user"], data.user);
+        queryClient.invalidateQueries({ queryKey: ["/api/permissions/me"] });
+      }
     },
     onError: (error: Error) => {
       toast({

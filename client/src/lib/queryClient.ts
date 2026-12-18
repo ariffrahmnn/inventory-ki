@@ -3,8 +3,13 @@ import { QueryClient, QueryFunction } from "@tanstack/react-query";
 async function throwIfResNotOk(res: Response) {
   if (!res.ok) {
     const text = (await res.text()) || res.statusText;
-    if (res.status === 401 && text.includes("SESSION_TIMEOUT")) {
-      sessionStorage.setItem("atk_session_timeout_notice", "1");
+    if (
+      res.status === 401 &&
+      (text.includes("SESSION_TIMEOUT") || text.includes("ACCOUNT_INACTIVE"))
+    ) {
+      if (text.includes("SESSION_TIMEOUT")) {
+        sessionStorage.setItem("atk_session_timeout_notice", "1");
+      }
       queryClient.setQueryData(["/api/user"], null);
       queryClient.removeQueries({
         predicate: (query) => query.queryKey[0] !== "/api/user",

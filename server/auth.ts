@@ -155,6 +155,21 @@ export function setupAuth(app: Express) {
     }
 
     if (req.isAuthenticated() && req.user) {
+      // Immediately terminate session if user account has been deactivated
+      if (!req.user.isActive) {
+        req.logout(() => {
+          req.session.destroy(() => {
+            res.clearCookie("connect.sid");
+            res.status(401).json({
+              code: "ACCOUNT_INACTIVE",
+              message:
+                "Akun Anda berstatus Nonaktif. Silakan hubungi Manager untuk mengaktifkan akun.",
+            });
+          });
+        });
+        return;
+      }
+
       const now = Date.now();
       const lastActivity = req.session.lastActivity;
 
@@ -199,6 +214,10 @@ export function setupAuth(app: Express) {
         const isValid = await comparePasswords(password, user.password);
         if (!isValid) {
           return done(null, false, { message: "INVALID_PASSWORD" });
+        }
+
+        if (!user.isActive) {
+          return done(null, false, { message: "ACCOUNT_INACTIVE" });
         }
 
         return done(null, user);
@@ -246,24 +265,27 @@ export function setupAuth(app: Express) {
       password: await hashPassword(password),
       role: "USER",
       isAdmin: false,
+      isActive: false,
     });
+
+    // Automatically create linked Employee record (Department: "-", Status: "inactive")
+    const employee = await storage.createEmployeeForUser(user);
 
     await logActivity({
       userId: user.id,
       username: user.username,
       role: user.role,
       activity: "REGISTER",
-      description: `Registrasi akun baru "${user.username}" dengan role Karyawan (USER)`,
+      description: `Pengguna "${user.username}" berhasil registrasi (Kode Karyawan: ${employee.code}, Status: Nonaktif)`,
       status: "SUCCESS",
     });
 
-    req.session.regenerate((regenErr) => {
-      if (regenErr) return next(regenErr);
-      req.login(user, (err) => {
-        if (err) return next(err);
-        req.session.lastActivity = Date.now();
-        res.status(201).json(sanitizeUser(user));
-      });
+    // New accounts start as Inactive and must be activated by Manager before logging in
+    res.status(201).json({
+      user: sanitizeUser(user),
+      pendingActivation: true,
+      message:
+        "Registrasi berhasil! Akun Anda berstatus Nonaktif. Silakan tunggu Manager mengaktifkan akun Anda sebelum login.",
     });
   });
 
@@ -311,6 +333,22 @@ export function setupAuth(app: Express) {
             });
             return res.status(423).json({
               message: `Akun terkunci sementara karena terlalu banyak percobaan gagal. Coba lagi dalam ${remainingMins} menit.`,
+            });
+          }
+
+          // Case 1b: Account is Inactive (Nonaktif)
+          if (info?.message === "ACCOUNT_INACTIVE" && existing) {
+            await logActivity({
+              userId: existing.id,
+              username: existing.username,
+              role: existing.role,
+              activity: "LOGIN_FAILED",
+              description: `Percobaan login ditolak: akun "${existing.username}" berstatus Nonaktif`,
+              status: "FAILED",
+            });
+            return res.status(403).json({
+              message:
+                "Akun Anda berstatus Nonaktif. Silakan hubungi Manager untuk mengaktifkan akun.",
             });
           }
 

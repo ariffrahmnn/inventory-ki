@@ -17,6 +17,7 @@ import { Package, Users, FileBarChart } from "lucide-react";
 export default function AuthPage() {
   const { user, loginMutation, registerMutation } = useAuth();
   const [sessionExpired, setSessionExpired] = useState(false);
+  const [registerSuccessMessage, setRegisterSuccessMessage] = useState<string | null>(null);
 
   useEffect(() => {
     if (sessionStorage.getItem(SESSION_TIMEOUT_NOTICE_KEY) === "1") {
@@ -62,6 +63,11 @@ export default function AuthPage() {
                 <AlertDescription>
                   Your session has expired due to inactivity. Please log in again to continue.
                 </AlertDescription>
+              </Alert>
+            )}
+            {registerSuccessMessage && (
+              <Alert className="mb-4 border-green-200 bg-green-50 text-green-800">
+                <AlertDescription>{registerSuccessMessage}</AlertDescription>
               </Alert>
             )}
             <Tabs defaultValue="login">
@@ -119,7 +125,15 @@ export default function AuthPage() {
                 <Form {...registerForm}>
                   <form
                     onSubmit={registerForm.handleSubmit((data) =>
-                      registerMutation.mutate(data)
+                      registerMutation.mutate(data, {
+                        onSuccess: (res) => {
+                          registerForm.reset();
+                          setRegisterSuccessMessage(
+                            res.message ||
+                              "Registrasi berhasil! Akun Anda berstatus Nonaktif. Silakan tunggu Manager mengaktifkan akun Anda sebelum login.",
+                          );
+                        },
+                      })
                     )}
                     className="space-y-4"
                   >

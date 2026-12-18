@@ -11,13 +11,14 @@ import {
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
-// Users table with roles & brute-force tracking
+// Users table with roles, activation status & brute-force tracking
 export const users = pgTable("users", {
   id: serial("id").primaryKey(),
   username: text("username").notNull().unique(),
   password: text("password").notNull(),
   role: text("role").notNull().default("USER"),
   isAdmin: boolean("is_admin").default(false).notNull(),
+  isActive: boolean("is_active").default(true).notNull(),
   failedLoginAttempts: integer("failed_login_attempts").default(0).notNull(),
   lockedUntil: timestamp("locked_until"),
 });
@@ -59,9 +60,10 @@ export const insertItemSchema = createInsertSchema(items).omit({
   qrCode: true,
 });
 
-// Employees table (existing)
+// Employees table (integrated with Users)
 export const employees = pgTable("employees", {
   id: serial("id").primaryKey(),
+  userId: integer("user_id").unique(),
   code: text("code").notNull().unique(),
   name: text("name").notNull(),
   department: text("department").notNull(),
@@ -77,6 +79,12 @@ export const insertEmployeeSchema = createInsertSchema(employees).extend({
   joinDate: z.string().refine((date) => !isNaN(Date.parse(date)), {
     message: "Invalid date format",
   }),
+});
+
+export const updateEmployeeProfileSchema = z.object({
+  name: z.string().trim().min(1, "Name is required"),
+  department: z.string().trim().min(1, "Department is required"),
+  status: z.enum(["active", "inactive"]),
 });
 
 // Allocations table with enhanced tracking
@@ -308,12 +316,6 @@ export const PERMISSION_CATEGORIES: PermissionCategory[] = [
         action: "view",
       },
       {
-        code: "employee.create",
-        label: "Menambahkan karyawan",
-        menuName: "employees",
-        action: "create",
-      },
-      {
         code: "employee.edit",
         label: "Mengubah data karyawan",
         menuName: "employees",
@@ -469,13 +471,15 @@ export const ACTIVITY_LABELS: Record<string, string> = {
   ACCOUNT_LOCKED: "Akun Terkunci",
   LOGOUT: "Logout",
   SESSION_AUTO_LOCK: "Session Auto-Lock",
-  REGISTER: "Registrasi",
+  REGISTER: "User Registered",
   CREATE_ITEM: "Tambah Barang",
   UPDATE_ITEM: "Ubah Barang",
   DELETE_ITEM: "Hapus Barang",
   CREATE_EMPLOYEE: "Tambah Karyawan",
-  UPDATE_EMPLOYEE: "Ubah Karyawan",
-  DELETE_EMPLOYEE: "Hapus Karyawan",
+  UPDATE_EMPLOYEE: "Employee Updated",
+  DELETE_EMPLOYEE: "Employee Deleted",
+  EMPLOYEE_ACTIVATED: "Employee Activated",
+  EMPLOYEE_DEACTIVATED: "Employee Deactivated",
   CREATE_ALLOCATION: "Distribusi Barang",
   UPDATE_ALLOCATION: "Ubah Distribusi",
   CREATE_REQUEST: "Permintaan ATK",
