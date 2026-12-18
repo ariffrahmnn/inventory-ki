@@ -21,7 +21,11 @@ export default function Employees() {
   const [selectedEmployee, setSelectedEmployee] = useState<Employee | null>(null);
   const [isEditDialogOpen, setIsEditDialogOpen] = useState(false);
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
-  const { canManageEmployees } = usePermissions();
+  const { hasPermission } = usePermissions();
+  const canCreateEmployees = hasPermission("employees", "create");
+  const canEditEmployees = hasPermission("employees", "edit");
+  const canDeleteEmployees = hasPermission("employees", "delete");
+  const showActionsColumn = canEditEmployees || canDeleteEmployees;
 
   const { data: employees = [] } = useQuery<Employee[]>({
     queryKey: ["/api/employees"],
@@ -135,7 +139,7 @@ export default function Employees() {
         <div className="flex justify-between items-center">
           <h1 className="text-3xl font-bold">Employees</h1>
 
-          {canManageEmployees && (
+          {canCreateEmployees && (
             <Dialog open={isAddDialogOpen} onOpenChange={setIsAddDialogOpen}>
               <DialogTrigger asChild>
                 <Button>
@@ -278,7 +282,7 @@ export default function Employees() {
                 <TableHead>Department</TableHead>
                 <TableHead>Join Date</TableHead>
                 <TableHead>Status</TableHead>
-                {canManageEmployees && <TableHead>Actions</TableHead>}
+                {showActionsColumn && <TableHead>Actions</TableHead>}
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -301,23 +305,27 @@ export default function Employees() {
                       {employee.status}
                     </span>
                   </TableCell>
-                  {canManageEmployees && (
+                  {showActionsColumn && (
                     <TableCell>
                       <div className="flex gap-2">
-                        <Button
-                          variant="outline"
-                          size="icon"
-                          onClick={() => handleEdit(employee)}
-                        >
-                          <Pencil className="h-4 w-4" />
-                        </Button>
-                        <Button
-                          variant="outline"
-                          size="icon"
-                          onClick={() => handleDelete(employee.id)}
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </Button>
+                        {canEditEmployees && (
+                          <Button
+                            variant="outline"
+                            size="icon"
+                            onClick={() => handleEdit(employee)}
+                          >
+                            <Pencil className="h-4 w-4" />
+                          </Button>
+                        )}
+                        {canDeleteEmployees && (
+                          <Button
+                            variant="outline"
+                            size="icon"
+                            onClick={() => handleDelete(employee.id)}
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </Button>
+                        )}
                       </div>
                     </TableCell>
                   )}

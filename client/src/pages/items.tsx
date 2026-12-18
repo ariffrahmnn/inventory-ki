@@ -21,7 +21,11 @@ export default function Items() {
   const [selectedItem, setSelectedItem] = useState<Item | null>(null);
   const [isEditDialogOpen, setIsEditDialogOpen] = useState(false);
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
-  const { canManageItems } = usePermissions();
+  const { hasPermission } = usePermissions();
+  const canCreateItems = hasPermission("items", "create");
+  const canEditItems = hasPermission("items", "edit");
+  const canDeleteItems = hasPermission("items", "delete");
+  const showActionsColumn = canEditItems || canDeleteItems;
 
   const { data: items = [] } = useQuery<Item[]>({
     queryKey: ["/api/items"],
@@ -132,7 +136,7 @@ export default function Items() {
         <div className="flex justify-between items-center">
           <h1 className="text-3xl font-bold">Items</h1>
 
-          {canManageItems && (
+          {canCreateItems && (
             <Dialog open={isAddDialogOpen} onOpenChange={setIsAddDialogOpen}>
               <DialogTrigger asChild>
                 <Button>
@@ -267,7 +271,7 @@ export default function Items() {
                 <TableHead>Quantity</TableHead>
                 <TableHead>Description</TableHead>
                 <TableHead>Warranty</TableHead>
-                {canManageItems && <TableHead>Actions</TableHead>}
+                {showActionsColumn && <TableHead>Actions</TableHead>}
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -278,23 +282,27 @@ export default function Items() {
                   <TableCell>{item.quantity}</TableCell>
                   <TableCell>{item.description}</TableCell>
                   <TableCell>{item.warranty}</TableCell>
-                  {canManageItems && (
+                  {showActionsColumn && (
                     <TableCell>
                       <div className="flex gap-2">
-                        <Button
-                          variant="outline"
-                          size="icon"
-                          onClick={() => handleEdit(item)}
-                        >
-                          <Pencil className="h-4 w-4" />
-                        </Button>
-                        <Button
-                          variant="outline"
-                          size="icon"
-                          onClick={() => handleDelete(item.id)}
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </Button>
+                        {canEditItems && (
+                          <Button
+                            variant="outline"
+                            size="icon"
+                            onClick={() => handleEdit(item)}
+                          >
+                            <Pencil className="h-4 w-4" />
+                          </Button>
+                        )}
+                        {canDeleteItems && (
+                          <Button
+                            variant="outline"
+                            size="icon"
+                            onClick={() => handleDelete(item.id)}
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </Button>
+                        )}
                       </div>
                     </TableCell>
                   )}

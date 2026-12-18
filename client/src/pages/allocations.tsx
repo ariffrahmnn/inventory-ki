@@ -12,6 +12,8 @@ import {
 } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/hooks/use-toast";
+import { usePermissions } from "@/hooks/use-permissions";
+import type { Allocation, Employee, Item } from "@shared/schema";
 import {
   Table,
   TableBody,
@@ -28,10 +30,17 @@ export default function Allocations() {
   const [returnDate, setReturnDate] = useState("");
   const { toast } = useToast();
   const queryClient = useQueryClient();
+  const { hasPermission } = usePermissions();
+  const canCreateAllocation = hasPermission("allocations", "create");
 
-  const { data: items = [] } = useQuery({ queryKey: ["/api/items"] });
-  const { data: employees = [] } = useQuery({ queryKey: ["/api/employees"] });
-  const { data: allocations = [] } = useQuery({ queryKey: ["/api/allocations"] });
+  const { data: options } = useQuery<{ items: Item[]; employees: Employee[] }>({
+    queryKey: ["/api/allocations/options"],
+  });
+  const items = options?.items ?? [];
+  const employees = options?.employees ?? [];
+  const { data: allocations = [] } = useQuery<Allocation[]>({
+    queryKey: ["/api/allocations"],
+  });
 
   const createAllocation = useMutation({
     mutationFn: async (data: any) => {
@@ -41,13 +50,14 @@ export default function Allocations() {
         body: JSON.stringify(data),
       });
       if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.error || "Failed to allocate item");
+        const error = await response.json().catch(() => ({}));
+        throw new Error(error.error || error.message || "Failed to allocate item");
       }
       return response.json();
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/allocations"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/allocations/options"] });
       queryClient.invalidateQueries({ queryKey: ["/api/items"] });
       toast({ title: "Item allocated successfully" });
       setSelectedItem("");
@@ -100,52 +110,47 @@ export default function Allocations() {
       <div className="space-y-6">
         <h1 className="text-3xl font-bold">Allocate Items</h1>
 
-        <div className="grid gap-4">
-          <Select value={selectedItem} onValueChange={setSelectedItem}>
-            <SelectTrigger>
-              <SelectValue placeholder="Select item" />
-            </SelectTrigger>
-            <SelectContent>
-              {items.map((item: any) => (
-                <SelectItem key={item.id} value={item.id.toString()}>
-                  {item.name} (Available: {item.quantity})
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+        {canCreateAllocation && (
+          <div className="grid gap-4">
+            <Select value={selectedItem} onValueChange={setSelectedItem}>
+              <SelectTrigger>
+                <SelectValue placeholder="Select item" />
+              </SelectTrigger>
+              <SelectContent>
+                {items.map((item: any) => (
+                  <SelectItem key={item.id} value={item.id.toString()}>
+                    {item.name} (Available: {item.quantity})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
 
-          <Select value={selectedEmployee} onValueChange={setSelectedEmployee}>
-            <SelectTrigger>
-              <SelectValue placeholder="Select employee" />
-            </SelectTrigger>
-            <SelectContent>
-              {employees.map((employee: any) => (
-                <SelectItem key={employee.id} value={employee.id.toString()}>
-                  {employee.name} ({employee.department})
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+            <Select value={selectedEmployee} onValueChange={setSelectedEmployee}>
+              <SelectTrigger>
+                <SelectValue placeholder="Select employee" />
+              </SelectTrigger>
+              <SelectContent>
+                {employees.map((employee: any) => (
+                  <SelectItem key={employee.id} value={employee.id.toString()}>
+                    {employee.name} ({employee.department})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
 
-          <Input
-            type="number"
-            min={1}
-            value={quantity}
-            onChange={(e) => setQuantity(parseInt(e.target.value))}
-            placeholder="Quantity"
-          />
+            <Input
+              type="number"
+              min={1}
+              value={quantity}
+              onChange={(e) => setQuantity(parseInt(e.target.value))}
+              placeholder="Quantity"
+            />
 
-          {/* <Input
-            type="date"
-            value={returnDate}
-            onChange={(e) => setReturnDate(e.target.value)}
-            placeholder="Return Date"
-          /> */}
-
-          <Button onClick={handleAllocate}>
-            Allocate Item
-          </Button>
-        </div>
+            <Button onClick={handleAllocate}>
+              Allocate Item
+            </Button>
+          </div>
+        )}
 
         <div className="space-y-4">
           <h2 className="text-2xl font-bold">Current Allocations</h2>

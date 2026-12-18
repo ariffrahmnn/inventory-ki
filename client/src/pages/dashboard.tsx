@@ -22,18 +22,20 @@ ChartJS.register(
   Legend,
 );
 
+import type { Allocation, Employee, Item } from "@shared/schema";
+
 export default function Dashboard() {
-  const { data: items } = useQuery({
-    queryKey: ["/api/items"],
+  const { data: summary } = useQuery<{
+    items: Item[];
+    employees: Employee[];
+    allocations: Allocation[];
+  }>({
+    queryKey: ["/api/dashboard/summary"],
   });
 
-  const { data: employees } = useQuery({
-    queryKey: ["/api/employees"],
-  });
-
-  const { data: allocations } = useQuery({
-    queryKey: ["/api/allocations"],
-  });
+  const items = summary?.items ?? [];
+  const employees = summary?.employees ?? [];
+  const allocations = summary?.allocations ?? [];
 
   const chartData = {
     labels: ["Uniforms", "Consumables", "Equipment"],

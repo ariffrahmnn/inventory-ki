@@ -1,105 +1,599 @@
-import type { Express } from "express";
+import type { Express, Request, Response, NextFunction } from "express";
 import { createServer, type Server } from "http";
 import { setupAuth } from "./auth";
 import { storage } from "./storage";
-import { 
-  insertItemSchema, insertEmployeeSchema, insertAllocationSchema,
-  insertMaintenanceSchema, insertItemRequestSchema, insertReportSchema,
-  Permissions, Role
+import { logActivity } from "./audit";
+import {
+  insertItemSchema,
+  insertEmployeeSchema,
+  insertAllocationSchema,
+  insertMaintenanceSchema,
+  insertItemRequestSchema,
+  insertReportSchema,
+  updatePermissionsSchema,
+  togglePermissionSchema,
+  PERMISSION_CATEGORIES,
+  MENU_DEFINITIONS,
+  Permissions,
+  type MenuName,
+  type PermissionAction,
+  type Role,
 } from "@shared/schema";
+
+function requireAuth(req: Request, res: Response, next: NextFunction) {
+  if (!req.isAuthenticated()) {
+    return res.status(401).json({ message: "Unauthorized" });
+  }
+  next();
+}
+
+function requirePermission(menuName: MenuName, action: PermissionAction) {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    if (!req.isAuthenticated() || !req.user) {
+      return res.status(401).json({ message: "Unauthorized" });
+    }
+
+    const allowed = await storage.hasPermission(req.user.role, menuName, action);
+    if (!allowed) {
+      const shouldLog =
+        menuName === "access_control" ||
+        menuName === "activity_log" ||
+        req.method !== "GET";
+
+      if (shouldLog) {
+        await logActivity({
+          userId: req.user.id,
+          username: req.user.username,
+          role: req.user.role,
+          activity: "ACCESS_DENIED",
+          description: `Akses ditolak pada menu "${menuName}" (aksi: ${action}, endpoint: ${req.method} ${req.path})`,
+          status: "FAILED",
+        });
+      }
+
+      return res.status(403).json({
+        message: "Akses ditolak: Anda tidak memiliki izin untuk melakukan tindakan ini.",
+      });
+    }
+
+    next();
+  };
+}
 
 export async function registerRoutes(app: Express): Promise<Server> {
   setupAuth(app);
 
-  // Items routes
-  app.get("/api/items", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    const items = await storage.getItems();
-    res.json(items);
+  // Seed default role permissions on startup
+  try {
+    await storage.seedDefaultPermissions();
+  } catch (err) {
+    console.error("[Permissions] Failed to seed default permissions:", err);
+  }
+
+  // ==================== ACCESS CONTROL ROUTES ====================
+
+  // Get current logged-in user's permissions
+  app.get("/api/permissions/me", requireAuth, async (req, res) => {
+    const perms = await storage.getPermissionsByRole(req.user!.role);
+    res.json(perms);
   });
 
-  app.post("/api/items", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    const parsed = insertItemSchema.safeParse(req.body);
-    if (!parsed.success) return res.status(400).json(parsed.error);
-    const item = await storage.createItem(parsed.data);
-    res.status(201).json(item);
-  });
+  // Get all role permissions (Manager only)
+  app.get(
+    "/api/permissions",
+    requirePermission("access_control", "view"),
+    async (_req, res) => {
+      const perms = await storage.getRolePermissions();
+      res.json(perms);
+    },
+  );
 
-  app.patch("/api/items/:id", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    const item = await storage.updateItem(parseInt(req.params.id), req.body);
-    res.json(item);
-  });
+  // Toggle a single permission for Admin or Karyawan (Manager only)
+  app.patch(
+    "/api/permissions/toggle",
+    requirePermission("access_control", "edit"),
+    async (req, res) => {
+      if (req.body?.role === "MANAGER") {
+        return res.status(403).json({
+          message: "Permission Manager bersifat protected dan tidak dapat diubah.",
+        });
+      }
 
-  app.delete("/api/items/:id", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    await storage.deleteItem(parseInt(req.params.id));
-    res.sendStatus(204);
-  });
+      const parsed = togglePermissionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          message: "Data perubahan permission tidak valid",
+          errors: parsed.error.flatten(),
+        });
+      }
 
-  // Employees routes
-  app.get("/api/employees", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    const employees = await storage.getEmployees();
-    res.json(employees);
-  });
+      const { role, menuName, action, enabled } = parsed.data;
 
-  app.post("/api/employees", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    const parsed = insertEmployeeSchema.safeParse(req.body);
-    if (!parsed.success) return res.status(400).json(parsed.error);
-    const employee = await storage.createEmployee(parsed.data);
-    res.status(201).json(employee);
-  });
+      if (menuName === "access_control") {
+        return res.status(403).json({
+          message:
+            "Permission Access Control bersifat khusus Manager dan tidak dapat diubah untuk role lain.",
+        });
+      }
 
-  app.patch("/api/employees/:id", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    const employee = await storage.updateEmployee(parseInt(req.params.id), req.body);
-    res.json(employee);
-  });
+      const updated = await storage.toggleRolePermission(
+        role,
+        menuName,
+        action,
+        enabled,
+      );
 
-  app.delete("/api/employees/:id", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    await storage.deleteEmployee(parseInt(req.params.id));
-    res.sendStatus(204);
-  });
+      const permItem = PERMISSION_CATEGORIES.flatMap((c) => c.items).find(
+        (i) => i.menuName === menuName && i.action === action,
+      );
+      const roleLabel = role === "USER" ? "Karyawan" : "Admin";
+      const statusText = enabled ? "Mengaktifkan" : "Menonaktifkan";
+      const permLabel = permItem
+        ? `${permItem.label} (${permItem.code})`
+        : `${menuName}.${action}`;
 
-  // Allocations routes
-  app.get("/api/allocations", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    const allocations = await storage.getAllocations();
-    res.json(allocations);
-  });
+      await logActivity({
+        userId: req.user!.id,
+        username: req.user!.username,
+        role: req.user!.role,
+        activity: "UPDATE_PERMISSION",
+        description: `${statusText} permission "${permLabel}" untuk role ${roleLabel}`,
+        status: "SUCCESS",
+      });
 
-  app.post("/api/allocations", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    const parsed = insertAllocationSchema.safeParse(req.body);
-    if (!parsed.success) return res.status(400).json(parsed.error);
-    
-    const item = await storage.getItem(parsed.data.itemId);
-    if (!item) return res.status(404).json({ error: "Item not found" });
-    
-    if (item.quantity < parsed.data.quantity) {
-      return res.status(400).json({ error: "Insufficient stock" });
-    }
+      res.json(updated);
+    },
+  );
 
-    // Update item quantity
-    await storage.updateItem(item.id, {
-      quantity: item.quantity - parsed.data.quantity
+  // Update role permissions in bulk (Manager only)
+  app.put(
+    "/api/permissions",
+    requirePermission("access_control", "edit"),
+    async (req, res) => {
+      const parsed = updatePermissionsSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          message: "Data pengaturan hak akses tidak valid",
+          errors: parsed.error.flatten(),
+        });
+      }
+
+      if (parsed.data.permissions.some((p) => p.role === "MANAGER")) {
+        return res.status(403).json({
+          message: "Permission Manager bersifat protected dan tidak dapat diubah.",
+        });
+      }
+
+      const menuLabelMap = new Map(
+        MENU_DEFINITIONS.map((m) => [m.key, m.label]),
+      );
+
+      const changedSummaries: string[] = [];
+      const beforeList = await storage.getRolePermissions();
+      const beforeMap = new Map(
+        beforeList.map((p) => [`${p.role}:${p.menuName}`, p]),
+      );
+
+      for (const item of parsed.data.permissions) {
+        if (item.menuName === "access_control") {
+          continue;
+        }
+        const prev = beforeMap.get(`${item.role}:${item.menuName}`);
+        const updated = await storage.upsertRolePermission(item);
+
+        const changed =
+          !prev ||
+          prev.canView !== updated.canView ||
+          prev.canCreate !== updated.canCreate ||
+          prev.canEdit !== updated.canEdit ||
+          prev.canDelete !== updated.canDelete;
+
+        if (changed) {
+          const activeActions = [
+            updated.canView ? "View" : null,
+            updated.canCreate ? "Create" : null,
+            updated.canEdit ? "Edit" : null,
+            updated.canDelete ? "Delete" : null,
+          ]
+            .filter(Boolean)
+            .join(", ");
+          const label = menuLabelMap.get(item.menuName) || item.menuName;
+          const roleLabel = item.role === "USER" ? "Karyawan" : "Admin";
+          changedSummaries.push(
+            `${roleLabel} - ${label}: [${activeActions || "Tidak ada izin"}]`,
+          );
+        }
+      }
+
+      await logActivity({
+        userId: req.user!.id,
+        username: req.user!.username,
+        role: req.user!.role,
+        activity: "UPDATE_PERMISSION",
+        description:
+          changedSummaries.length > 0
+            ? `Mengubah hak akses: ${changedSummaries.join("; ")}`
+            : "Menyimpan pengaturan hak akses (tidak ada perubahan)",
+        status: "SUCCESS",
+      });
+
+      const allPerms = await storage.getRolePermissions();
+      res.json(allPerms);
+    },
+  );
+
+  // ==================== ACTIVITY LOG ROUTES (READ-ONLY) ====================
+
+  app.get(
+    "/api/activity-logs",
+    requirePermission("activity_log", "view"),
+    async (req, res) => {
+      const username =
+        typeof req.query.username === "string" ? req.query.username : undefined;
+      const activity =
+        typeof req.query.activity === "string" ? req.query.activity : undefined;
+      const date =
+        typeof req.query.date === "string" ? req.query.date : undefined;
+
+      const logs = await storage.getActivityLogs({ username, activity, date });
+      res.json(logs);
+    },
+  );
+
+  // Explicitly block any attempt to modify or delete activity logs
+  app.all(["/api/activity-logs", "/api/activity-logs/*"], (_req, res) => {
+    return res.status(403).json({
+      message: "Catatan aktivitas bersifat permanen dan tidak dapat diubah atau dihapus.",
     });
-
-    const allocation = await storage.createAllocation(parsed.data);
-    res.status(201).json(allocation);
   });
 
-  app.patch("/api/allocations/:id", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    const allocation = await storage.updateAllocation(parseInt(req.params.id), req.body);
-    res.json(allocation);
-  });
+  // ==================== DASHBOARD SUMMARY ROUTE ====================
 
-  // Maintenance Record routes
+  app.get(
+    "/api/dashboard/summary",
+    requirePermission("dashboard", "view"),
+    async (_req, res) => {
+      const [items, employees, allocations] = await Promise.all([
+        storage.getItems(),
+        storage.getEmployees(),
+        storage.getAllocations(),
+      ]);
+      res.json({ items, employees, allocations });
+    },
+  );
+
+  // ==================== ITEMS ROUTES ====================
+
+  app.get(
+    "/api/items",
+    requirePermission("items", "view"),
+    async (_req, res) => {
+      const items = await storage.getItems();
+      res.json(items);
+    },
+  );
+
+  app.post(
+    "/api/items",
+    requirePermission("items", "create"),
+    async (req, res) => {
+      const parsed = insertItemSchema.safeParse(req.body);
+      if (!parsed.success) {
+        await logActivity({
+          userId: req.user!.id,
+          username: req.user!.username,
+          role: req.user!.role,
+          activity: "CREATE_ITEM",
+          description: `Gagal menambahkan barang: data tidak valid`,
+          status: "FAILED",
+        });
+        return res.status(400).json(parsed.error);
+      }
+
+      const item = await storage.createItem(parsed.data);
+      await logActivity({
+        userId: req.user!.id,
+        username: req.user!.username,
+        role: req.user!.role,
+        activity: "CREATE_ITEM",
+        description: `Menambahkan barang ATK "${item.name}" (Kategori: ${item.category}, Jumlah: ${item.quantity})`,
+        status: "SUCCESS",
+      });
+      res.status(201).json(item);
+    },
+  );
+
+  app.patch(
+    "/api/items/:id",
+    requirePermission("items", "edit"),
+    async (req, res) => {
+      const id = parseInt(req.params.id);
+      const existing = await storage.getItem(id);
+      if (!existing) {
+        return res.status(404).json({ message: "Barang tidak ditemukan" });
+      }
+      const item = await storage.updateItem(id, req.body);
+      await logActivity({
+        userId: req.user!.id,
+        username: req.user!.username,
+        role: req.user!.role,
+        activity: "UPDATE_ITEM",
+        description: `Mengubah data barang "${item.name}" (ID: ${item.id}, Jumlah: ${item.quantity})`,
+        status: "SUCCESS",
+      });
+      res.json(item);
+    },
+  );
+
+  app.delete(
+    "/api/items/:id",
+    requirePermission("items", "delete"),
+    async (req, res) => {
+      const id = parseInt(req.params.id);
+      const existing = await storage.getItem(id);
+      await storage.deleteItem(id);
+      await logActivity({
+        userId: req.user!.id,
+        username: req.user!.username,
+        role: req.user!.role,
+        activity: "DELETE_ITEM",
+        description: existing
+          ? `Menghapus barang "${existing.name}" (ID: ${id})`
+          : `Menghapus barang dengan ID: ${id}`,
+        status: "SUCCESS",
+      });
+      res.sendStatus(204);
+    },
+  );
+
+  // ==================== EMPLOYEES ROUTES ====================
+
+  app.get(
+    "/api/employees",
+    requirePermission("employees", "view"),
+    async (_req, res) => {
+      const employees = await storage.getEmployees();
+      res.json(employees);
+    },
+  );
+
+  app.post(
+    "/api/employees",
+    requirePermission("employees", "create"),
+    async (req, res) => {
+      const parsed = insertEmployeeSchema.safeParse(req.body);
+      if (!parsed.success) {
+        await logActivity({
+          userId: req.user!.id,
+          username: req.user!.username,
+          role: req.user!.role,
+          activity: "CREATE_EMPLOYEE",
+          description: `Gagal menambahkan data karyawan: data tidak valid`,
+          status: "FAILED",
+        });
+        return res.status(400).json(parsed.error);
+      }
+
+      const employee = await storage.createEmployee(parsed.data);
+      await logActivity({
+        userId: req.user!.id,
+        username: req.user!.username,
+        role: req.user!.role,
+        activity: "CREATE_EMPLOYEE",
+        description: `Menambahkan karyawan "${employee.name}" (Kode: ${employee.code}, Dept: ${employee.department})`,
+        status: "SUCCESS",
+      });
+      res.status(201).json(employee);
+    },
+  );
+
+  app.patch(
+    "/api/employees/:id",
+    requirePermission("employees", "edit"),
+    async (req, res) => {
+      const id = parseInt(req.params.id);
+      const existing = await storage.getEmployee(id);
+      if (!existing) {
+        return res.status(404).json({ message: "Karyawan tidak ditemukan" });
+      }
+      const employee = await storage.updateEmployee(id, req.body);
+      await logActivity({
+        userId: req.user!.id,
+        username: req.user!.username,
+        role: req.user!.role,
+        activity: "UPDATE_EMPLOYEE",
+        description: `Mengubah data karyawan "${employee.name}" (Kode: ${employee.code}, Dept: ${employee.department})`,
+        status: "SUCCESS",
+      });
+      res.json(employee);
+    },
+  );
+
+  app.delete(
+    "/api/employees/:id",
+    requirePermission("employees", "delete"),
+    async (req, res) => {
+      const id = parseInt(req.params.id);
+      const existing = await storage.getEmployee(id);
+      await storage.deleteEmployee(id);
+      await logActivity({
+        userId: req.user!.id,
+        username: req.user!.username,
+        role: req.user!.role,
+        activity: "DELETE_EMPLOYEE",
+        description: existing
+          ? `Menghapus karyawan "${existing.name}" (Kode: ${existing.code})`
+          : `Menghapus karyawan dengan ID: ${id}`,
+        status: "SUCCESS",
+      });
+      res.sendStatus(204);
+    },
+  );
+
+  // ==================== ALLOCATIONS & REQUESTS ROUTES ====================
+
+  app.get(
+    "/api/allocations",
+    requirePermission("allocations", "view"),
+    async (_req, res) => {
+      const allocations = await storage.getAllocations();
+      res.json(allocations);
+    },
+  );
+
+  app.get(
+    "/api/allocations/options",
+    requirePermission("allocations", "view"),
+    async (_req, res) => {
+      const [items, employees] = await Promise.all([
+        storage.getItems(),
+        storage.getEmployees(),
+      ]);
+      res.json({ items, employees });
+    },
+  );
+
+  app.post(
+    "/api/allocations",
+    requirePermission("allocations", "create"),
+    async (req, res) => {
+      const parsed = insertAllocationSchema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json(parsed.error);
+
+      const item = await storage.getItem(parsed.data.itemId);
+      if (!item) return res.status(404).json({ error: "Item not found" });
+
+      const employee = await storage.getEmployee(parsed.data.employeeId);
+
+      if (item.quantity < parsed.data.quantity) {
+        await logActivity({
+          userId: req.user!.id,
+          username: req.user!.username,
+          role: req.user!.role,
+          activity: "CREATE_ALLOCATION",
+          description: `Gagal distribusi barang "${item.name}" ke "${employee?.name ?? `ID ${parsed.data.employeeId}`}" (diminta: ${parsed.data.quantity}, stok tersedia: ${item.quantity})`,
+          status: "FAILED",
+        });
+        return res.status(400).json({ error: "Insufficient stock" });
+      }
+
+      // Update item quantity
+      await storage.updateItem(item.id, {
+        quantity: item.quantity - parsed.data.quantity,
+      });
+
+      const allocation = await storage.createAllocation(parsed.data);
+      await logActivity({
+        userId: req.user!.id,
+        username: req.user!.username,
+        role: req.user!.role,
+        activity: "CREATE_ALLOCATION",
+        description: `Mencatat distribusi barang "${item.name}" sebanyak ${parsed.data.quantity} unit ke karyawan "${employee?.name ?? `ID ${parsed.data.employeeId}`}"`,
+        status: "SUCCESS",
+      });
+      res.status(201).json(allocation);
+    },
+  );
+
+  app.patch(
+    "/api/allocations/:id",
+    requirePermission("allocations", "edit"),
+    async (req, res) => {
+      const id = parseInt(req.params.id);
+      const allocation = await storage.updateAllocation(id, req.body);
+      await logActivity({
+        userId: req.user!.id,
+        username: req.user!.username,
+        role: req.user!.role,
+        activity: "UPDATE_ALLOCATION",
+        description: `Mengubah status distribusi ID #${id} menjadi "${allocation.status}"`,
+        status: "SUCCESS",
+      });
+      res.json(allocation);
+    },
+  );
+
+  // Item Request routes
+  app.get(
+    "/api/requests",
+    requirePermission("allocations", "view"),
+    async (_req, res) => {
+      const requests = await storage.getItemRequests();
+      res.json(requests);
+    },
+  );
+
+  app.get(
+    "/api/requests/:id",
+    requirePermission("allocations", "view"),
+    async (req, res) => {
+      const request = await storage.getItemRequest(parseInt(req.params.id));
+      if (!request) return res.sendStatus(404);
+      res.json(request);
+    },
+  );
+
+  app.post(
+    "/api/requests",
+    requirePermission("allocations", "create"),
+    async (req, res) => {
+      const parsed = insertItemRequestSchema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json(parsed.error);
+      const request = await storage.createItemRequest(parsed.data);
+      const item = await storage.getItem(request.itemId);
+      const employee = await storage.getEmployee(request.employeeId);
+      await logActivity({
+        userId: req.user!.id,
+        username: req.user!.username,
+        role: req.user!.role,
+        activity: "CREATE_REQUEST",
+        description: `Mengajukan permintaan ATK "${item?.name ?? `ID ${request.itemId}`}" (${request.quantity} unit) untuk "${employee?.name ?? `ID ${request.employeeId}`}"`,
+        status: "SUCCESS",
+      });
+      res.status(201).json(request);
+    },
+  );
+
+  app.patch(
+    "/api/requests/:id",
+    requirePermission("allocations", "edit"),
+    async (req, res) => {
+      const id = parseInt(req.params.id);
+      const request = await storage.updateItemRequest(id, {
+        ...req.body,
+        approvedBy: req.body.status === "APPROVED" ? req.user!.id : undefined,
+        approvalDate:
+          req.body.status === "APPROVED" ? new Date().toISOString() : undefined,
+      });
+
+      const activityType =
+        req.body.status === "APPROVED"
+          ? "APPROVE_REQUEST"
+          : req.body.status === "REJECTED"
+            ? "REJECT_REQUEST"
+            : "UPDATE_ALLOCATION";
+      const actionLabel =
+        req.body.status === "APPROVED"
+          ? "Menyetujui"
+          : req.body.status === "REJECTED"
+            ? "Menolak"
+            : "Mengubah";
+
+      await logActivity({
+        userId: req.user!.id,
+        username: req.user!.username,
+        role: req.user!.role,
+        activity: activityType,
+        description: `${actionLabel} permintaan ATK #${id} (Status: ${request.status})`,
+        status: "SUCCESS",
+      });
+
+      res.json(request);
+    },
+  );
+
+  // ==================== MAINTENANCE ROUTES ====================
+
   app.get("/api/maintenance", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     const userRole = req.user.role as Role;
@@ -131,76 +625,60 @@ export async function registerRoutes(app: Express): Promise<Server> {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     const userRole = req.user.role as Role;
     if (!Permissions.canApproveMaintenance(userRole)) return res.sendStatus(403);
-    const record = await storage.updateMaintenanceRecord(parseInt(req.params.id), req.body);
+    const record = await storage.updateMaintenanceRecord(
+      parseInt(req.params.id),
+      req.body,
+    );
     res.json(record);
   });
 
-  // Item Request routes
-  app.get("/api/requests", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    const requests = await storage.getItemRequests();
-    res.json(requests);
-  });
+  // ==================== REPORT ROUTES ====================
 
-  app.get("/api/requests/:id", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    const request = await storage.getItemRequest(parseInt(req.params.id));
-    if (!request) return res.sendStatus(404);
-    res.json(request);
-  });
+  app.get(
+    "/api/reports/summary",
+    requirePermission("reports", "view"),
+    async (_req, res) => {
+      const [items, employees, allocations] = await Promise.all([
+        storage.getItems(),
+        storage.getEmployees(),
+        storage.getAllocations(),
+      ]);
+      res.json({ items, employees, allocations });
+    },
+  );
 
-  app.post("/api/requests", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    const parsed = insertItemRequestSchema.safeParse(req.body);
-    if (!parsed.success) return res.status(400).json(parsed.error);
-    const request = await storage.createItemRequest(parsed.data);
-    res.status(201).json(request);
-  });
+  app.get(
+    "/api/reports",
+    requirePermission("reports", "view"),
+    async (_req, res) => {
+      const reports = await storage.getReports();
+      res.json(reports);
+    },
+  );
 
-  app.patch("/api/requests/:id", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    const userRole = req.user.role as Role;
-    if (req.body.status === "APPROVED" && !Permissions.canApproveRequests(userRole)) {
-      return res.sendStatus(403);
-    }
-    const request = await storage.updateItemRequest(parseInt(req.params.id), {
-      ...req.body,
-      approvedBy: req.body.status === "APPROVED" ? req.user.id : undefined,
-      approvalDate: req.body.status === "APPROVED" ? new Date().toISOString() : undefined
-    });
-    res.json(request);
-  });
+  app.get(
+    "/api/reports/:id",
+    requirePermission("reports", "view"),
+    async (req, res) => {
+      const report = await storage.getReport(parseInt(req.params.id));
+      if (!report) return res.sendStatus(404);
+      res.json(report);
+    },
+  );
 
-  // Report routes
-  app.get("/api/reports", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    const userRole = req.user.role as Role;
-    if (!Permissions.canViewReports(userRole)) return res.sendStatus(403);
-    const reports = await storage.getReports();
-    res.json(reports);
-  });
-
-  app.get("/api/reports/:id", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    const userRole = req.user.role as Role;
-    if (!Permissions.canViewReports(userRole)) return res.sendStatus(403);
-    const report = await storage.getReport(parseInt(req.params.id));
-    if (!report) return res.sendStatus(404);
-    res.json(report);
-  });
-
-  app.post("/api/reports", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    const userRole = req.user.role as Role;
-    if (!Permissions.canCreateReports(userRole)) return res.sendStatus(403);
-    const parsed = insertReportSchema.safeParse(req.body);
-    if (!parsed.success) return res.status(400).json(parsed.error);
-    const report = await storage.createReport({
-      ...parsed.data,
-      generatedBy: req.user.id,
-    });
-    res.status(201).json(report);
-  });
+  app.post(
+    "/api/reports",
+    requirePermission("reports", "view"),
+    async (req, res) => {
+      const parsed = insertReportSchema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json(parsed.error);
+      const report = await storage.createReport({
+        ...parsed.data,
+        generatedBy: req.user!.id,
+      });
+      res.status(201).json(report);
+    },
+  );
 
   const httpServer = createServer(app);
   return httpServer;

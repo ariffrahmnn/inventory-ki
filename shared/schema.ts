@@ -143,6 +143,38 @@ export const insertReportSchema = createInsertSchema(reports).omit({
   generatedAt: true,
 });
 
+// Role Permissions (Access Control)
+export const rolePermissions = pgTable("role_permissions", {
+  id: serial("id").primaryKey(),
+  role: text("role").notNull(), // ADMIN, MANAGER, USER
+  menuName: text("menu_name").notNull(),
+  canView: boolean("can_view").default(false).notNull(),
+  canCreate: boolean("can_create").default(false).notNull(),
+  canEdit: boolean("can_edit").default(false).notNull(),
+  canDelete: boolean("can_delete").default(false).notNull(),
+});
+
+export const insertRolePermissionSchema = createInsertSchema(rolePermissions).omit({
+  id: true,
+});
+
+// Activity Logs (Accountability)
+export const activityLogs = pgTable("activity_logs", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id"),
+  username: text("username").notNull(),
+  role: text("role").notNull().default("UNKNOWN"),
+  activity: text("activity").notNull(),
+  description: text("description").notNull(),
+  status: text("status").notNull().default("SUCCESS"), // SUCCESS, FAILED
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+export const insertActivityLogSchema = createInsertSchema(activityLogs).omit({
+  id: true,
+  createdAt: true,
+});
+
 // Types
 export type User = typeof users.$inferSelect;
 export type InsertUser = z.infer<typeof insertUserSchema>;
@@ -165,9 +197,281 @@ export type InsertItemRequest = z.infer<typeof insertItemRequestSchema>;
 export type Report = typeof reports.$inferSelect;
 export type InsertReport = z.infer<typeof insertReportSchema>;
 
-export type Role = "ADMIN" | "MANAGER" | "USER";
+export type RolePermission = typeof rolePermissions.$inferSelect;
+export type InsertRolePermission = z.infer<typeof insertRolePermissionSchema>;
 
-// Enhanced permissions
+export type ActivityLog = typeof activityLogs.$inferSelect;
+export type InsertActivityLog = z.infer<typeof insertActivityLogSchema>;
+
+export const ROLES = ["ADMIN", "MANAGER", "USER"] as const;
+export type Role = (typeof ROLES)[number];
+
+export const MENU_NAMES = [
+  "dashboard",
+  "items",
+  "employees",
+  "allocations",
+  "reports",
+  "activity_log",
+  "access_control",
+] as const;
+export type MenuName = (typeof MENU_NAMES)[number];
+
+export type PermissionAction = "view" | "create" | "edit" | "delete";
+
+export interface MenuDefinition {
+  key: MenuName;
+  label: string;
+  description: string;
+  actions: PermissionAction[];
+  adminOnly?: boolean;
+}
+
+export interface PermissionMatrixItem {
+  code: string;
+  label: string;
+  menuName: MenuName;
+  action: PermissionAction;
+  managerOnly?: boolean;
+}
+
+export interface PermissionCategory {
+  id: string;
+  title: string;
+  items: PermissionMatrixItem[];
+}
+
+export const PERMISSION_CATEGORIES: PermissionCategory[] = [
+  {
+    id: "dashboard",
+    title: "Dashboard",
+    items: [
+      {
+        code: "dashboard.view",
+        label: "Melihat dashboard",
+        menuName: "dashboard",
+        action: "view",
+      },
+    ],
+  },
+  {
+    id: "items",
+    title: "Items / Data Barang",
+    items: [
+      {
+        code: "item.view",
+        label: "Melihat daftar barang",
+        menuName: "items",
+        action: "view",
+      },
+      {
+        code: "item.create",
+        label: "Menambahkan barang",
+        menuName: "items",
+        action: "create",
+      },
+      {
+        code: "item.edit",
+        label: "Mengubah data barang",
+        menuName: "items",
+        action: "edit",
+      },
+      {
+        code: "item.delete",
+        label: "Menghapus barang",
+        menuName: "items",
+        action: "delete",
+      },
+    ],
+  },
+  {
+    id: "employees",
+    title: "Employees / Data Karyawan",
+    items: [
+      {
+        code: "employee.view",
+        label: "Melihat data karyawan",
+        menuName: "employees",
+        action: "view",
+      },
+      {
+        code: "employee.create",
+        label: "Menambahkan karyawan",
+        menuName: "employees",
+        action: "create",
+      },
+      {
+        code: "employee.edit",
+        label: "Mengubah data karyawan",
+        menuName: "employees",
+        action: "edit",
+      },
+      {
+        code: "employee.delete",
+        label: "Menghapus karyawan",
+        menuName: "employees",
+        action: "delete",
+      },
+    ],
+  },
+  {
+    id: "allocations",
+    title: "Allocations / Permintaan dan Distribusi",
+    items: [
+      {
+        code: "allocation.view",
+        label: "Melihat permintaan & distribusi",
+        menuName: "allocations",
+        action: "view",
+      },
+      {
+        code: "allocation.create",
+        label: "Mengajukan permintaan & mencatat distribusi",
+        menuName: "allocations",
+        action: "create",
+      },
+      {
+        code: "allocation.edit",
+        label: "Mengubah & menyetujui permintaan",
+        menuName: "allocations",
+        action: "edit",
+      },
+    ],
+  },
+  {
+    id: "reports",
+    title: "Reports",
+    items: [
+      {
+        code: "report.view",
+        label: "Melihat laporan",
+        menuName: "reports",
+        action: "view",
+      },
+    ],
+  },
+  {
+    id: "activity_log",
+    title: "Aktivitas Log",
+    items: [
+      {
+        code: "activity_log.view",
+        label: "Melihat aktivitas log",
+        menuName: "activity_log",
+        action: "view",
+      },
+    ],
+  },
+  {
+    id: "access_control",
+    title: "Access Control",
+    items: [
+      {
+        code: "access_control.view",
+        label: "Melihat halaman Access Control",
+        menuName: "access_control",
+        action: "view",
+        managerOnly: true,
+      },
+      {
+        code: "access_control.edit",
+        label: "Mengubah permission",
+        menuName: "access_control",
+        action: "edit",
+        managerOnly: true,
+      },
+    ],
+  },
+];
+
+export const togglePermissionSchema = z.object({
+  role: z.enum(["ADMIN", "USER"]),
+  menuName: z.enum(MENU_NAMES),
+  action: z.enum(["view", "create", "edit", "delete"]),
+  enabled: z.boolean(),
+});
+
+export const MENU_DEFINITIONS: MenuDefinition[] = [
+  {
+    key: "dashboard",
+    label: "Dashboard",
+    description: "Ringkasan statistik dan informasi inventory",
+    actions: ["view"],
+  },
+  {
+    key: "items",
+    label: "Items / Data Barang",
+    description: "Pengelolaan data barang ATK",
+    actions: ["view", "create", "edit", "delete"],
+  },
+  {
+    key: "employees",
+    label: "Employees / Data Karyawan",
+    description: "Pengelolaan data karyawan",
+    actions: ["view", "create", "edit", "delete"],
+  },
+  {
+    key: "allocations",
+    label: "Allocations / Permintaan & Distribusi",
+    description: "Permintaan dan distribusi barang ATK",
+    actions: ["view", "create", "edit"],
+  },
+  {
+    key: "reports",
+    label: "Reports / Laporan",
+    description: "Laporan stok barang dan alokasi karyawan",
+    actions: ["view"],
+  },
+  {
+    key: "activity_log",
+    label: "Aktivitas Log",
+    description: "Riwayat aktivitas pengguna dalam sistem",
+    actions: ["view"],
+  },
+  {
+    key: "access_control",
+    label: "Access Control",
+    description: "Pengaturan hak akses pengguna (Khusus Manager)",
+    actions: ["view", "edit"],
+    adminOnly: true,
+  },
+];
+
+export const updatePermissionItemSchema = z.object({
+  role: z.enum(ROLES),
+  menuName: z.enum(MENU_NAMES),
+  canView: z.boolean(),
+  canCreate: z.boolean(),
+  canEdit: z.boolean(),
+  canDelete: z.boolean(),
+});
+
+export const updatePermissionsSchema = z.object({
+  permissions: z.array(updatePermissionItemSchema).min(1),
+});
+
+export const ACTIVITY_LABELS: Record<string, string> = {
+  LOGIN: "Login",
+  LOGIN_FAILED: "Login Gagal",
+  LOGOUT: "Logout",
+  SESSION_AUTO_LOCK: "Session Auto-Lock",
+  REGISTER: "Registrasi",
+  CREATE_ITEM: "Tambah Barang",
+  UPDATE_ITEM: "Ubah Barang",
+  DELETE_ITEM: "Hapus Barang",
+  CREATE_EMPLOYEE: "Tambah Karyawan",
+  UPDATE_EMPLOYEE: "Ubah Karyawan",
+  DELETE_EMPLOYEE: "Hapus Karyawan",
+  CREATE_ALLOCATION: "Distribusi Barang",
+  UPDATE_ALLOCATION: "Ubah Distribusi",
+  CREATE_REQUEST: "Permintaan ATK",
+  APPROVE_REQUEST: "Setujui Permintaan",
+  REJECT_REQUEST: "Tolak Permintaan",
+  UPDATE_PERMISSION: "Ubah Hak Akses",
+  ACCESS_DENIED: "Akses Ditolak",
+};
+
+// Enhanced permissions (legacy fallback)
 export const Permissions = {
   canManageUsers: (role: Role) => role === "ADMIN",
   canManageItems: (role: Role) => ["ADMIN", "MANAGER"].includes(role),

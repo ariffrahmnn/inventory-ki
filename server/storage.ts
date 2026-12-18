@@ -6,6 +6,8 @@ import {
   maintenanceRecords,
   itemRequests,
   reports,
+  rolePermissions,
+  activityLogs,
 } from "@shared/schema";
 import type {
   User,
@@ -22,10 +24,16 @@ import type {
   InsertItemRequest,
   Report,
   InsertReport,
+  RolePermission,
+  InsertRolePermission,
+  ActivityLog,
+  InsertActivityLog,
+  MenuName,
+  PermissionAction,
   Role,
 } from "@shared/schema";
 import { db } from "./db";
-import { eq } from "drizzle-orm";
+import { eq, and, desc, ilike, gte, lte, SQL } from "drizzle-orm";
 import session from "express-session";
 import connectPg from "connect-pg-simple";
 import { pool } from "./db";
@@ -88,6 +96,31 @@ export interface IStorage {
   getReports(): Promise<Report[]>;
   getReport(id: number): Promise<Report | undefined>;
   createReport(report: InsertReport): Promise<Report>;
+
+  // Role Permission operations (Access Control)
+  seedDefaultPermissions(): Promise<void>;
+  getRolePermissions(): Promise<RolePermission[]>;
+  getPermissionsByRole(role: string): Promise<RolePermission[]>;
+  hasPermission(
+    role: string,
+    menuName: MenuName,
+    action: PermissionAction,
+  ): Promise<boolean>;
+  upsertRolePermission(perm: InsertRolePermission): Promise<RolePermission>;
+  toggleRolePermission(
+    role: "ADMIN" | "USER",
+    menuName: MenuName,
+    action: PermissionAction,
+    enabled: boolean,
+  ): Promise<RolePermission>;
+
+  // Activity Log operations (Accountability - append-only)
+  createActivityLog(log: InsertActivityLog): Promise<ActivityLog>;
+  getActivityLogs(filters?: {
+    username?: string;
+    activity?: string;
+    date?: string;
+  }): Promise<ActivityLog[]>;
 
   // Session store
   sessionStore: session.Store;
@@ -177,9 +210,10 @@ export class DatabaseStorage implements IStorage {
     id: number,
     updateData: Partial<InsertEmployee>,
   ): Promise<Employee> {
-    const employeeData = { ...updateData };
-    if (updateData.joinDate) {
-      employeeData.joinDate = new Date(updateData.joinDate).toISOString();
+    const { joinDate, ...rest } = updateData;
+    const employeeData: Record<string, any> = { ...rest };
+    if (joinDate) {
+      employeeData.joinDate = new Date(joinDate);
     }
     const [employee] = await db
       .update(employees)
@@ -316,12 +350,13 @@ export class DatabaseStorage implements IStorage {
     id: number,
     updateData: Partial<InsertItemRequest> & { approvalDate?: string },
   ): Promise<ItemRequest> {
-    const requestData = { ...updateData };
-    if (updateData.requestDate) {
-      requestData.requestDate = new Date(updateData.requestDate);
+    const { requestDate, approvalDate, ...rest } = updateData;
+    const requestData: Record<string, any> = { ...rest };
+    if (requestDate) {
+      requestData.requestDate = new Date(requestDate);
     }
-    if (updateData.approvalDate) {
-      requestData.approvalDate = new Date(updateData.approvalDate);
+    if (approvalDate) {
+      requestData.approvalDate = new Date(approvalDate);
     }
     const [request] = await db
       .update(itemRequests)
@@ -351,6 +386,256 @@ export class DatabaseStorage implements IStorage {
       })
       .returning();
     return result;
+  }
+
+  // Role Permission operations (Access Control)
+  async seedDefaultPermissions(): Promise<void> {
+    const defaults: InsertRolePermission[] = [
+      // MANAGER - protected, always full access
+      { role: "MANAGER", menuName: "dashboard", canView: true, canCreate: false, canEdit: false, canDelete: false },
+      { role: "MANAGER", menuName: "items", canView: true, canCreate: true, canEdit: true, canDelete: true },
+      { role: "MANAGER", menuName: "employees", canView: true, canCreate: true, canEdit: true, canDelete: true },
+      { role: "MANAGER", menuName: "allocations", canView: true, canCreate: true, canEdit: true, canDelete: false },
+      { role: "MANAGER", menuName: "reports", canView: true, canCreate: false, canEdit: false, canDelete: false },
+      { role: "MANAGER", menuName: "activity_log", canView: true, canCreate: false, canEdit: false, canDelete: false },
+      { role: "MANAGER", menuName: "access_control", canView: true, canCreate: false, canEdit: true, canDelete: false },
+
+      // ADMIN - configurable by Manager (default operational access, no access_control)
+      { role: "ADMIN", menuName: "dashboard", canView: true, canCreate: false, canEdit: false, canDelete: false },
+      { role: "ADMIN", menuName: "items", canView: true, canCreate: true, canEdit: true, canDelete: true },
+      { role: "ADMIN", menuName: "employees", canView: true, canCreate: true, canEdit: true, canDelete: true },
+      { role: "ADMIN", menuName: "allocations", canView: true, canCreate: true, canEdit: true, canDelete: false },
+      { role: "ADMIN", menuName: "reports", canView: true, canCreate: false, canEdit: false, canDelete: false },
+      { role: "ADMIN", menuName: "activity_log", canView: true, canCreate: false, canEdit: false, canDelete: false },
+      { role: "ADMIN", menuName: "access_control", canView: false, canCreate: false, canEdit: false, canDelete: false },
+
+      // USER (Karyawan) - configurable by Manager
+      { role: "USER", menuName: "dashboard", canView: true, canCreate: false, canEdit: false, canDelete: false },
+      { role: "USER", menuName: "items", canView: true, canCreate: false, canEdit: false, canDelete: false },
+      { role: "USER", menuName: "employees", canView: true, canCreate: false, canEdit: false, canDelete: false },
+      { role: "USER", menuName: "allocations", canView: true, canCreate: true, canEdit: false, canDelete: false },
+      { role: "USER", menuName: "reports", canView: false, canCreate: false, canEdit: false, canDelete: false },
+      { role: "USER", menuName: "activity_log", canView: false, canCreate: false, canEdit: false, canDelete: false },
+      { role: "USER", menuName: "access_control", canView: false, canCreate: false, canEdit: false, canDelete: false },
+    ];
+
+    const existing = await db.select().from(rolePermissions);
+    const existingKeys = new Set(existing.map((p) => `${p.role}:${p.menuName}`));
+
+    const missing = defaults.filter(
+      (d) => !existingKeys.has(`${d.role}:${d.menuName}`),
+    );
+    if (missing.length > 0) {
+      await db.insert(rolePermissions).values(missing);
+    }
+
+    // Ensure MANAGER rows stay protected (all active) and non-Manager access_control stays false
+    for (const d of defaults) {
+      if (d.role === "MANAGER" || d.menuName === "access_control") {
+        await db
+          .update(rolePermissions)
+          .set({
+            canView: d.canView,
+            canCreate: d.canCreate,
+            canEdit: d.canEdit,
+            canDelete: d.canDelete,
+          })
+          .where(
+            and(
+              eq(rolePermissions.role, d.role),
+              eq(rolePermissions.menuName, d.menuName),
+            ),
+          );
+      }
+    }
+  }
+
+  async getRolePermissions(): Promise<RolePermission[]> {
+    return await db.select().from(rolePermissions);
+  }
+
+  async getPermissionsByRole(role: string): Promise<RolePermission[]> {
+    return await db
+      .select()
+      .from(rolePermissions)
+      .where(eq(rolePermissions.role, role));
+  }
+
+  async hasPermission(
+    role: string,
+    menuName: MenuName,
+    action: PermissionAction,
+  ): Promise<boolean> {
+    // Manager is protected and always has all permissions
+    if (role === "MANAGER") {
+      return true;
+    }
+
+    // Access Control is strictly Manager-only
+    if (menuName === "access_control") {
+      return false;
+    }
+
+    const [perm] = await db
+      .select()
+      .from(rolePermissions)
+      .where(
+        and(
+          eq(rolePermissions.role, role),
+          eq(rolePermissions.menuName, menuName),
+        ),
+      );
+
+    if (!perm) return false;
+
+    switch (action) {
+      case "view":
+        return perm.canView;
+      case "create":
+        return perm.canCreate;
+      case "edit":
+        return perm.canEdit;
+      case "delete":
+        return perm.canDelete;
+      default:
+        return false;
+    }
+  }
+
+  async upsertRolePermission(
+    perm: InsertRolePermission,
+  ): Promise<RolePermission> {
+    if (perm.role === "MANAGER") {
+      throw new Error("Permission Manager bersifat protected dan tidak dapat diubah.");
+    }
+
+    // Enforce security rule: access_control stays strictly Manager-only
+    const sanitized: InsertRolePermission =
+      perm.menuName === "access_control"
+        ? {
+            ...perm,
+            canView: false,
+            canCreate: false,
+            canEdit: false,
+            canDelete: false,
+          }
+        : perm;
+
+    const [existing] = await db
+      .select()
+      .from(rolePermissions)
+      .where(
+        and(
+          eq(rolePermissions.role, sanitized.role),
+          eq(rolePermissions.menuName, sanitized.menuName),
+        ),
+      );
+
+    if (existing) {
+      const [updated] = await db
+        .update(rolePermissions)
+        .set({
+          canView: sanitized.canView,
+          canCreate: sanitized.canCreate,
+          canEdit: sanitized.canEdit,
+          canDelete: sanitized.canDelete,
+        })
+        .where(eq(rolePermissions.id, existing.id))
+        .returning();
+      return updated;
+    }
+
+    const [inserted] = await db
+      .insert(rolePermissions)
+      .values(sanitized)
+      .returning();
+    return inserted;
+  }
+
+  async toggleRolePermission(
+    role: "ADMIN" | "USER",
+    menuName: MenuName,
+    action: PermissionAction,
+    enabled: boolean,
+  ): Promise<RolePermission> {
+    const [existing] = await db
+      .select()
+      .from(rolePermissions)
+      .where(
+        and(
+          eq(rolePermissions.role, role),
+          eq(rolePermissions.menuName, menuName),
+        ),
+      );
+
+    const base: InsertRolePermission = existing
+      ? {
+          role,
+          menuName,
+          canView: existing.canView,
+          canCreate: existing.canCreate,
+          canEdit: existing.canEdit,
+          canDelete: existing.canDelete,
+        }
+      : {
+          role,
+          menuName,
+          canView: false,
+          canCreate: false,
+          canEdit: false,
+          canDelete: false,
+        };
+
+    if (action === "view") base.canView = enabled;
+    if (action === "create") base.canCreate = enabled;
+    if (action === "edit") base.canEdit = enabled;
+    if (action === "delete") base.canDelete = enabled;
+
+    return await this.upsertRolePermission(base);
+  }
+
+  // Activity Log operations (Accountability - append-only, immutable)
+  async createActivityLog(log: InsertActivityLog): Promise<ActivityLog> {
+    const [result] = await db.insert(activityLogs).values(log).returning();
+    return result;
+  }
+
+  async getActivityLogs(filters?: {
+    username?: string;
+    activity?: string;
+    date?: string;
+  }): Promise<ActivityLog[]> {
+    const conditions: SQL[] = [];
+
+    if (filters?.username && filters.username.trim() !== "") {
+      conditions.push(ilike(activityLogs.username, `%${filters.username.trim()}%`));
+    }
+
+    if (filters?.activity && filters.activity !== "ALL") {
+      conditions.push(eq(activityLogs.activity, filters.activity));
+    }
+
+    if (filters?.date && filters.date.trim() !== "") {
+      const startOfDay = new Date(`${filters.date}T00:00:00.000`);
+      const endOfDay = new Date(`${filters.date}T23:59:59.999`);
+      if (!isNaN(startOfDay.getTime()) && !isNaN(endOfDay.getTime())) {
+        conditions.push(gte(activityLogs.createdAt, startOfDay));
+        conditions.push(lte(activityLogs.createdAt, endOfDay));
+      }
+    }
+
+    if (conditions.length > 0) {
+      return await db
+        .select()
+        .from(activityLogs)
+        .where(and(...conditions))
+        .orderBy(desc(activityLogs.createdAt));
+    }
+
+    return await db
+      .select()
+      .from(activityLogs)
+      .orderBy(desc(activityLogs.createdAt));
   }
 }
 

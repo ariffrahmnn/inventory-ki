@@ -7,6 +7,10 @@ import {
 import { insertUserSchema, User as SelectUser, InsertUser } from "@shared/schema";
 import { getQueryFn, apiRequest, queryClient } from "../lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
+import {
+  useIdleTimeout,
+  SESSION_TIMEOUT_NOTICE_KEY,
+} from "@/hooks/use-idle-timeout";
 
 type AuthContextType = {
   user: SelectUser | null;
@@ -37,7 +41,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return await res.json();
     },
     onSuccess: (user: SelectUser) => {
+      sessionStorage.removeItem(SESSION_TIMEOUT_NOTICE_KEY);
       queryClient.setQueryData(["/api/user"], user);
+      queryClient.invalidateQueries({ queryKey: ["/api/permissions/me"] });
     },
     onError: (error: Error) => {
       toast({
@@ -54,7 +60,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return await res.json();
     },
     onSuccess: (user: SelectUser) => {
+      sessionStorage.removeItem(SESSION_TIMEOUT_NOTICE_KEY);
       queryClient.setQueryData(["/api/user"], user);
+      queryClient.invalidateQueries({ queryKey: ["/api/permissions/me"] });
     },
     onError: (error: Error) => {
       toast({
@@ -70,6 +78,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await apiRequest("POST", "/api/logout");
     },
     onSuccess: () => {
+      queryClient.clear();
       queryClient.setQueryData(["/api/user"], null);
     },
     onError: (error: Error) => {
@@ -80,6 +89,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       });
     },
   });
+
+  useIdleTimeout(user ?? null);
 
   return (
     <AuthContext.Provider

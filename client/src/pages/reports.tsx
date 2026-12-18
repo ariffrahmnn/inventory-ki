@@ -18,23 +18,24 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Loader2 } from "lucide-react";
+import type { Allocation, Employee, Item } from "@shared/schema";
 
 export default function Reports() {
   const [reportType, setReportType] = useState("stock");
 
-  const { data: items = [], isLoading: itemsLoading } = useQuery({
-    queryKey: ["/api/items"],
+  const { data: summary, isLoading } = useQuery<{
+    items: Item[];
+    employees: Employee[];
+    allocations: Allocation[];
+  }>({
+    queryKey: ["/api/reports/summary"],
   });
 
-  const { data: employees = [], isLoading: employeesLoading } = useQuery({
-    queryKey: ["/api/employees"],
-  });
+  const items = summary?.items ?? [];
+  const employees = summary?.employees ?? [];
+  const allocations = summary?.allocations ?? [];
 
-  const { data: allocations = [], isLoading: allocationsLoading } = useQuery({
-    queryKey: ["/api/allocations"],
-  });
-
-  if (itemsLoading || employeesLoading || allocationsLoading) {
+  if (isLoading) {
     return (
       <Layout>
         <div className="flex items-center justify-center h-[calc(100vh-200px)]">

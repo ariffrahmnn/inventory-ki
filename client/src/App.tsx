@@ -12,6 +12,8 @@ import Employees from "@/pages/employees";
 import Reports from "@/pages/reports";
 import Maintenance from "@/pages/maintenance";
 import Allocations from "@/pages/allocations";
+import AccessControl from "@/pages/access-control";
+import ActivityLogPage from "@/pages/activity-log";
 
 function App() {
   return (
@@ -21,28 +23,28 @@ function App() {
           <Route path="/login">{() => <AuthPage />}</Route>
           <Route path="/">
             {() => (
-              <ProtectedRoute>
+              <ProtectedRoute menu="dashboard">
                 <Dashboard />
               </ProtectedRoute>
             )}
           </Route>
           <Route path="/items">
             {() => (
-              <ProtectedRoute>
+              <ProtectedRoute menu="items">
                 <Items />
               </ProtectedRoute>
             )}
           </Route>
           <Route path="/employees">
             {() => (
-              <ProtectedRoute>
+              <ProtectedRoute menu="employees">
                 <Employees />
               </ProtectedRoute>
             )}
           </Route>
           <Route path="/reports">
             {() => (
-              <ProtectedRoute>
+              <ProtectedRoute menu="reports">
                 <Reports />
               </ProtectedRoute>
             )}
@@ -56,8 +58,22 @@ function App() {
           </Route>
           <Route path="/allocations">
             {() => (
-              <ProtectedRoute>
+              <ProtectedRoute menu="allocations">
                 <Allocations />
+              </ProtectedRoute>
+            )}
+          </Route>
+          <Route path="/activity-log">
+            {() => (
+              <ProtectedRoute menu="activity_log">
+                <ActivityLogPage />
+              </ProtectedRoute>
+            )}
+          </Route>
+          <Route path="/access-control">
+            {() => (
+              <ProtectedRoute menu="access_control" managerOnly>
+                <AccessControl />
               </ProtectedRoute>
             )}
           </Route>

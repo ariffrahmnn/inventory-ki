@@ -1,4 +1,8 @@
+import { useState, useEffect } from "react";
 import { useAuth } from "@/hooks/use-auth";
+import { SESSION_TIMEOUT_NOTICE_KEY } from "@/hooks/use-idle-timeout";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Clock } from "lucide-react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { insertUserSchema } from "@shared/schema";
@@ -13,6 +17,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 
 export default function AuthPage() {
   const { user, loginMutation, registerMutation } = useAuth();
+  const [sessionExpired, setSessionExpired] = useState(false);
+
+  useEffect(() => {
+    if (sessionStorage.getItem(SESSION_TIMEOUT_NOTICE_KEY) === "1") {
+      setSessionExpired(true);
+    }
+  }, []);
 
   const loginForm = useForm({
     resolver: zodResolver(insertUserSchema.pick({ username: true, password: true })),
@@ -47,6 +58,14 @@ export default function AuthPage() {
             </CardDescription>
           </CardHeader>
           <CardContent>
+            {sessionExpired && (
+              <Alert variant="destructive" className="mb-4">
+                <Clock className="h-4 w-4" />
+                <AlertDescription>
+                  Your session has expired due to inactivity. Please log in again to continue.
+                </AlertDescription>
+              </Alert>
+            )}
             <Tabs defaultValue="login">
               <TabsList className="grid w-full grid-cols-2">
                 <TabsTrigger value="login">Login</TabsTrigger>
