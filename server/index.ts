@@ -5,6 +5,61 @@ import dotenv from "dotenv";
 
 dotenv.config();
 const app = express();
+
+// Security headers
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("X-XSS-Protection", "1; mode=block");
+  next();
+});
+
+// Block direct access to sensitive files and directories
+const BLOCKED_PATH_PREFIXES = [
+  "/.env",
+  "/.git",
+  "/.replit",
+  "/server",
+  "/shared",
+  "/migrations",
+  "/node_modules",
+  "/log.txt",
+];
+
+const BLOCKED_FILENAMES = [
+  "package.json",
+  "package-lock.json",
+  "drizzle.config.ts",
+  ".env",
+  "log.txt",
+];
+
+app.use((req, res, next) => {
+  let decodedPath = req.path;
+  try {
+    decodedPath = decodeURIComponent(req.path);
+  } catch {
+    return res.status(400).json({ message: "Invalid URL encoding" });
+  }
+
+  const normalized = decodedPath.toLowerCase();
+  const isBlockedPrefix = BLOCKED_PATH_PREFIXES.some(
+    (prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`),
+  );
+  const basename = normalized.split("/").pop() || "";
+  const isBlockedFile =
+    BLOCKED_FILENAMES.includes(basename) || normalized.endsWith(".sql");
+
+  if (isBlockedPrefix || isBlockedFile) {
+    return res.status(403).json({
+      message: "Akses ditolak: resource ini dilindungi.",
+    });
+  }
+
+  next();
+});
+
 app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
 
@@ -46,8 +101,10 @@ app.use((req, res, next) => {
     const status = err.status || err.statusCode || 500;
     const message = err.message || "Internal Server Error";
 
-    res.status(status).json({ message });
-    throw err;
+    console.error(`[Error ${status}]`, err);
+    if (!res.headersSent) {
+      res.status(status).json({ message });
+    }
   });
 
   // importantly only setup vite in development and after

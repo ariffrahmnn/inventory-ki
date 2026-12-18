@@ -11,6 +11,7 @@ import {
 } from "@shared/schema";
 import type {
   User,
+  SafeUser,
   InsertUser,
   Item,
   InsertItem,
@@ -44,7 +45,14 @@ export interface IStorage {
   // User operations
   getUser(id: number): Promise<User | undefined>;
   getUserByUsername(username: string): Promise<User | undefined>;
+  getUsers(): Promise<SafeUser[]>;
   createUser(user: InsertUser): Promise<User>;
+  updateUserLoginAttempts(
+    id: number,
+    failedLoginAttempts: number,
+    lockedUntil: Date | null,
+  ): Promise<void>;
+  updateUserRole(id: number, role: Role): Promise<SafeUser>;
 
   // Item operations
   getItems(): Promise<Item[]>;
@@ -150,9 +158,36 @@ export class DatabaseStorage implements IStorage {
     return user;
   }
 
+  async getUsers(): Promise<SafeUser[]> {
+    const rows = await db.select().from(users);
+    return rows.map(({ password: _password, ...safe }) => safe);
+  }
+
   async createUser(insertUser: InsertUser): Promise<User> {
     const [user] = await db.insert(users).values(insertUser).returning();
     return user;
+  }
+
+  async updateUserLoginAttempts(
+    id: number,
+    failedLoginAttempts: number,
+    lockedUntil: Date | null,
+  ): Promise<void> {
+    await db
+      .update(users)
+      .set({ failedLoginAttempts, lockedUntil })
+      .where(eq(users.id, id));
+  }
+
+  async updateUserRole(id: number, role: Role): Promise<SafeUser> {
+    const [updated] = await db
+      .update(users)
+      .set({ role, isAdmin: role === "ADMIN" })
+      .where(eq(users.id, id))
+      .returning();
+    if (!updated) throw new Error("User not found");
+    const { password: _password, ...safe } = updated;
+    return safe;
   }
 
   // Item operations

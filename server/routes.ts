@@ -12,6 +12,7 @@ import {
   insertReportSchema,
   updatePermissionsSchema,
   togglePermissionSchema,
+  updateUserRoleSchema,
   PERMISSION_CATEGORIES,
   MENU_DEFINITIONS,
   Permissions,
@@ -19,6 +20,13 @@ import {
   type PermissionAction,
   type Role,
 } from "@shared/schema";
+
+function parseIdParam(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const num = Number(raw);
+  if (!Number.isSafeInteger(num) || num <= 0) return null;
+  return num;
+}
 
 function requireAuth(req: Request, res: Response, next: NextFunction) {
   if (!req.isAuthenticated()) {
@@ -247,6 +255,77 @@ export async function registerRoutes(app: Express): Promise<Server> {
     });
   });
 
+  // ==================== USER MANAGEMENT ROUTES ====================
+
+  app.get("/api/users", requireAuth, async (req, res) => {
+    if (req.user!.role !== "MANAGER" && req.user!.role !== "ADMIN") {
+      await logActivity({
+        userId: req.user!.id,
+        username: req.user!.username,
+        role: req.user!.role,
+        activity: "ACCESS_DENIED",
+        description: `Akses ditolak pada daftar pengguna (endpoint: GET /api/users)`,
+        status: "FAILED",
+      });
+      return res.status(403).json({
+        message: "Akses ditolak: hanya Manager atau Admin yang dapat melihat daftar pengguna.",
+      });
+    }
+    const allUsers = await storage.getUsers();
+    res.json(allUsers);
+  });
+
+  app.patch("/api/users/:id/role", requireAuth, async (req, res) => {
+    if (req.user!.role !== "MANAGER") {
+      await logActivity({
+        userId: req.user!.id,
+        username: req.user!.username,
+        role: req.user!.role,
+        activity: "ACCESS_DENIED",
+        description: `Akses ditolak saat mencoba mengubah role pengguna (endpoint: PATCH /api/users/${req.params.id}/role)`,
+        status: "FAILED",
+      });
+      return res.status(403).json({
+        message: "Akses ditolak: hanya Manager yang dapat mengubah role pengguna.",
+      });
+    }
+
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      return res.status(400).json({ message: "ID pengguna tidak valid" });
+    }
+
+    if (id === req.user!.id) {
+      return res.status(400).json({
+        message: "Tidak dapat mengubah role akun diri sendiri.",
+      });
+    }
+
+    const parsed = updateUserRoleSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        message: "Role tidak valid. Pilih ADMIN, MANAGER, atau USER.",
+      });
+    }
+
+    const targetUser = await storage.getUser(id);
+    if (!targetUser) {
+      return res.status(404).json({ message: "Pengguna tidak ditemukan" });
+    }
+
+    const updatedUser = await storage.updateUserRole(id, parsed.data.role);
+    await logActivity({
+      userId: req.user!.id,
+      username: req.user!.username,
+      role: req.user!.role,
+      activity: "UPDATE_USER_ROLE",
+      description: `Mengubah role pengguna "${targetUser.username}" dari ${targetUser.role} menjadi ${parsed.data.role}`,
+      status: "SUCCESS",
+    });
+
+    res.json(updatedUser);
+  });
+
   // ==================== DASHBOARD SUMMARY ROUTE ====================
 
   app.get(
@@ -307,7 +386,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     "/api/items/:id",
     requirePermission("items", "edit"),
     async (req, res) => {
-      const id = parseInt(req.params.id);
+      const id = parseIdParam(req.params.id);
+      if (!id) return res.status(400).json({ message: "ID barang tidak valid" });
       const existing = await storage.getItem(id);
       if (!existing) {
         return res.status(404).json({ message: "Barang tidak ditemukan" });
@@ -329,7 +409,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     "/api/items/:id",
     requirePermission("items", "delete"),
     async (req, res) => {
-      const id = parseInt(req.params.id);
+      const id = parseIdParam(req.params.id);
+      if (!id) return res.status(400).json({ message: "ID barang tidak valid" });
       const existing = await storage.getItem(id);
       await storage.deleteItem(id);
       await logActivity({
@@ -391,7 +472,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     "/api/employees/:id",
     requirePermission("employees", "edit"),
     async (req, res) => {
-      const id = parseInt(req.params.id);
+      const id = parseIdParam(req.params.id);
+      if (!id) return res.status(400).json({ message: "ID karyawan tidak valid" });
       const existing = await storage.getEmployee(id);
       if (!existing) {
         return res.status(404).json({ message: "Karyawan tidak ditemukan" });
@@ -413,7 +495,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     "/api/employees/:id",
     requirePermission("employees", "delete"),
     async (req, res) => {
-      const id = parseInt(req.params.id);
+      const id = parseIdParam(req.params.id);
+      if (!id) return res.status(400).json({ message: "ID karyawan tidak valid" });
       const existing = await storage.getEmployee(id);
       await storage.deleteEmployee(id);
       await logActivity({
@@ -499,7 +582,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     "/api/allocations/:id",
     requirePermission("allocations", "edit"),
     async (req, res) => {
-      const id = parseInt(req.params.id);
+      const id = parseIdParam(req.params.id);
+      if (!id) return res.status(400).json({ message: "ID alokasi tidak valid" });
       const allocation = await storage.updateAllocation(id, req.body);
       await logActivity({
         userId: req.user!.id,
@@ -527,7 +611,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
     "/api/requests/:id",
     requirePermission("allocations", "view"),
     async (req, res) => {
-      const request = await storage.getItemRequest(parseInt(req.params.id));
+      const id = parseIdParam(req.params.id);
+      if (!id) return res.status(400).json({ message: "ID permintaan tidak valid" });
+      const request = await storage.getItemRequest(id);
       if (!request) return res.sendStatus(404);
       res.json(request);
     },
@@ -558,7 +644,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     "/api/requests/:id",
     requirePermission("allocations", "edit"),
     async (req, res) => {
-      const id = parseInt(req.params.id);
+      const id = parseIdParam(req.params.id);
+      if (!id) return res.status(400).json({ message: "ID permintaan tidak valid" });
       const request = await storage.updateItemRequest(id, {
         ...req.body,
         approvedBy: req.body.status === "APPROVED" ? req.user!.id : undefined,
@@ -606,7 +693,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     const userRole = req.user.role as Role;
     if (!Permissions.canApproveMaintenance(userRole)) return res.sendStatus(403);
-    const record = await storage.getMaintenanceRecord(parseInt(req.params.id));
+    const id = parseIdParam(req.params.id);
+    if (!id) return res.status(400).json({ message: "ID maintenance tidak valid" });
+    const record = await storage.getMaintenanceRecord(id);
     if (!record) return res.sendStatus(404);
     res.json(record);
   });
@@ -625,10 +714,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     const userRole = req.user.role as Role;
     if (!Permissions.canApproveMaintenance(userRole)) return res.sendStatus(403);
-    const record = await storage.updateMaintenanceRecord(
-      parseInt(req.params.id),
-      req.body,
-    );
+    const id = parseIdParam(req.params.id);
+    if (!id) return res.status(400).json({ message: "ID maintenance tidak valid" });
+    const record = await storage.updateMaintenanceRecord(id, req.body);
     res.json(record);
   });
 
@@ -660,7 +748,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
     "/api/reports/:id",
     requirePermission("reports", "view"),
     async (req, res) => {
-      const report = await storage.getReport(parseInt(req.params.id));
+      const id = parseIdParam(req.params.id);
+      if (!id) return res.status(400).json({ message: "ID laporan tidak valid" });
+      const report = await storage.getReport(id);
       if (!report) return res.sendStatus(404);
       res.json(report);
     },

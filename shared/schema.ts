@@ -11,19 +11,30 @@ import {
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
-// Users table with roles (existing)
+// Users table with roles & brute-force tracking
 export const users = pgTable("users", {
   id: serial("id").primaryKey(),
   username: text("username").notNull().unique(),
   password: text("password").notNull(),
   role: text("role").notNull().default("USER"),
   isAdmin: boolean("is_admin").default(false).notNull(),
+  failedLoginAttempts: integer("failed_login_attempts").default(0).notNull(),
+  lockedUntil: timestamp("locked_until"),
 });
 
 export const insertUserSchema = createInsertSchema(users).extend({
   username: z.string().min(1, "Username is required"),
   password: z.string().min(6, "Password must be at least 6 characters"),
   role: z.enum(["ADMIN", "MANAGER", "USER"]).default("USER"),
+});
+
+export const registerUserSchema = z.object({
+  username: z.string().trim().min(3, "Username minimal 3 karakter"),
+  password: z.string().min(6, "Password minimal 6 karakter"),
+});
+
+export const updateUserRoleSchema = z.object({
+  role: z.enum(["ADMIN", "MANAGER", "USER"]),
 });
 
 // Items table with enhanced tracking
@@ -177,7 +188,9 @@ export const insertActivityLogSchema = createInsertSchema(activityLogs).omit({
 
 // Types
 export type User = typeof users.$inferSelect;
+export type SafeUser = Omit<User, "password">;
 export type InsertUser = z.infer<typeof insertUserSchema>;
+export type RegisterUser = z.infer<typeof registerUserSchema>;
 
 export type Item = typeof items.$inferSelect;
 export type InsertItem = z.infer<typeof insertItemSchema>;
@@ -453,6 +466,7 @@ export const updatePermissionsSchema = z.object({
 export const ACTIVITY_LABELS: Record<string, string> = {
   LOGIN: "Login",
   LOGIN_FAILED: "Login Gagal",
+  ACCOUNT_LOCKED: "Akun Terkunci",
   LOGOUT: "Logout",
   SESSION_AUTO_LOCK: "Session Auto-Lock",
   REGISTER: "Registrasi",
@@ -468,6 +482,7 @@ export const ACTIVITY_LABELS: Record<string, string> = {
   APPROVE_REQUEST: "Setujui Permintaan",
   REJECT_REQUEST: "Tolak Permintaan",
   UPDATE_PERMISSION: "Ubah Hak Akses",
+  UPDATE_USER_ROLE: "Ubah Role / Jabatan",
   ACCESS_DENIED: "Akses Ditolak",
 };
 

@@ -14,6 +14,7 @@ import Maintenance from "@/pages/maintenance";
 import Allocations from "@/pages/allocations";
 import AccessControl from "@/pages/access-control";
 import ActivityLogPage from "@/pages/activity-log";
+import ForbiddenPage from "@/pages/forbidden";
 
 function App() {
   return (
@@ -77,6 +78,7 @@ function App() {
               </ProtectedRoute>
             )}
           </Route>
+          <Route path="/403">{() => <ForbiddenPage />}</Route>
           <Route>{() => <NotFound />}</Route>
         </Switch>
         <Toaster />

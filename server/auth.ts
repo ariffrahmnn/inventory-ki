@@ -1,12 +1,16 @@
 import passport from "passport";
 import { Strategy as LocalStrategy } from "passport-local";
-import { Express } from "express";
+import { Express, Request, Response, NextFunction } from "express";
 import session from "express-session";
 import { scrypt, randomBytes, timingSafeEqual } from "crypto";
 import { promisify } from "util";
 import { storage } from "./storage";
 import { logActivity } from "./audit";
-import { User as SelectUser } from "@shared/schema";
+import {
+  registerUserSchema,
+  type User as SelectUser,
+  type SafeUser,
+} from "@shared/schema";
 import dotenv from "dotenv";
 
 dotenv.config();
@@ -29,7 +33,17 @@ const IDLE_TIMEOUT_MS =
     ? Number(process.env.IDLE_TIMEOUT_MS)
     : DEFAULT_IDLE_TIMEOUT_MS;
 
+const MAX_FAILED_LOGIN_ATTEMPTS = 3;
+const ACCOUNT_LOCK_DURATION_MS = 15 * 60 * 1000; // 15 minutes
+const RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
+const RATE_LIMIT_MAX_REQUESTS = 10;
+
 const scryptAsync = promisify(scrypt);
+
+export function sanitizeUser(user: SelectUser): SafeUser {
+  const { password: _password, ...safeUser } = user;
+  return safeUser;
+}
 
 async function hashPassword(password: string) {
   const salt = randomBytes(16).toString("hex");
@@ -39,18 +53,62 @@ async function hashPassword(password: string) {
 
 async function comparePasswords(supplied: string, stored: string) {
   const [hashed, salt] = stored.split(".");
+  if (!hashed || !salt) return false;
   const hashedBuf = Buffer.from(hashed, "hex");
   const suppliedBuf = (await scryptAsync(supplied, salt, 64)) as Buffer;
   return timingSafeEqual(hashedBuf, suppliedBuf);
 }
 
-export function setupAuth(app: Express) {
-  const sessionSettings: session.SessionOptions = {
+// In-memory IP rate limiter for /api/login and /api/register (10 req/min/IP)
+const authRateMap = new Map<string, { count: number; resetAt: number }>();
 
-    secret: process.env.SESSION_SECRET!,
+function authRateLimiter(req: Request, res: Response, next: NextFunction) {
+  const ip = req.ip || req.socket.remoteAddress || "unknown";
+  const now = Date.now();
+  const entry = authRateMap.get(ip);
+
+  if (!entry || now >= entry.resetAt) {
+    authRateMap.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    return next();
+  }
+
+  if (entry.count >= RATE_LIMIT_MAX_REQUESTS) {
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil((entry.resetAt - now) / 1000),
+    );
+    res.setHeader("Retry-After", String(retryAfterSeconds));
+    return res.status(429).json({
+      message: `Terlalu banyak percobaan. Silakan coba lagi dalam ${retryAfterSeconds} detik.`,
+    });
+  }
+
+  entry.count += 1;
+  return next();
+}
+
+export function setupAuth(app: Express) {
+  const sessionSecret = process.env.SESSION_SECRET;
+  if (!sessionSecret || sessionSecret.trim().length === 0) {
+    throw new Error(
+      "SESSION_SECRET environment variable must be set for secure session management.",
+    );
+  }
+
+  const isProduction = process.env.NODE_ENV === "production";
+  const secureCookie = isProduction && process.env.COOKIE_SECURE !== "false";
+
+  const sessionSettings: session.SessionOptions = {
+    secret: sessionSecret,
     resave: false,
     saveUninitialized: false,
     store: storage.sessionStore,
+    cookie: {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: secureCookie,
+      maxAge: 24 * 60 * 60 * 1000, // 24 hours
+    },
   };
 
   app.set("trust proxy", 1);
@@ -59,8 +117,8 @@ export function setupAuth(app: Express) {
   app.use(passport.session());
 
   const terminateSessionForAutoLock = async (
-    req: Parameters<Express["use"]>[0] extends (req: infer R, ...args: any[]) => any ? R : any,
-    res: any,
+    req: Request,
+    res: Response,
     statusCode: number,
     body: Record<string, any>,
   ) => {
@@ -100,7 +158,10 @@ export function setupAuth(app: Express) {
       const now = Date.now();
       const lastActivity = req.session.lastActivity;
 
-      if (typeof lastActivity === "number" && now - lastActivity >= IDLE_TIMEOUT_MS) {
+      if (
+        typeof lastActivity === "number" &&
+        now - lastActivity >= IDLE_TIMEOUT_MS
+      ) {
         await terminateSessionForAutoLock(req, res, 401, {
           code: "SESSION_TIMEOUT",
           message:
@@ -124,41 +185,67 @@ export function setupAuth(app: Express) {
 
   passport.use(
     new LocalStrategy(async (username, password, done) => {
-      const user = await storage.getUserByUsername(username);
-      if (!user || !(await comparePasswords(password, user.password))) {
-        return done(null, false);
-      } else {
+      try {
+        const user = await storage.getUserByUsername(username);
+        if (!user) {
+          return done(null, false, { message: "Username atau password salah" });
+        }
+
+        // Check temporary lockout
+        if (user.lockedUntil && new Date(user.lockedUntil) > new Date()) {
+          return done(null, false, { message: "ACCOUNT_LOCKED" });
+        }
+
+        const isValid = await comparePasswords(password, user.password);
+        if (!isValid) {
+          return done(null, false, { message: "INVALID_PASSWORD" });
+        }
+
         return done(null, user);
+      } catch (err) {
+        return done(err);
       }
     }),
   );
 
   passport.serializeUser((user, done) => done(null, user.id));
   passport.deserializeUser(async (id: number, done) => {
-    const user = await storage.getUser(id);
-    done(null, user);
+    try {
+      const user = await storage.getUser(id);
+      done(null, user);
+    } catch (err) {
+      done(err);
+    }
   });
 
-  app.post("/api/register", async (req, res, next) => {
-    const existingUser = await storage.getUserByUsername(req.body.username);
+  // Public registration: always creates role "USER" (Karyawan), isAdmin: false
+  app.post("/api/register", authRateLimiter, async (req, res, next) => {
+    const parsed = registerUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        message: parsed.error.errors[0]?.message || "Data registrasi tidak valid",
+      });
+    }
+
+    const { username, password } = parsed.data;
+    const existingUser = await storage.getUserByUsername(username);
     if (existingUser) {
       await logActivity({
         userId: null,
-        username: req.body.username || "unknown",
-        role: req.body.role || "USER",
+        username,
+        role: "USER",
         activity: "REGISTER",
-        description: `Registrasi gagal: username "${req.body.username}" sudah digunakan`,
+        description: `Registrasi gagal: username "${username}" sudah digunakan`,
         status: "FAILED",
       });
-      return res.status(400).send("Username already exists");
+      return res.status(400).json({ message: "Username already exists" });
     }
 
-    const role = req.body.role || "USER";
     const user = await storage.createUser({
-      ...req.body,
-      role,
-      isAdmin: role === "ADMIN",
-      password: await hashPassword(req.body.password),
+      username,
+      password: await hashPassword(password),
+      role: "USER",
+      isAdmin: false,
     });
 
     await logActivity({
@@ -166,31 +253,100 @@ export function setupAuth(app: Express) {
       username: user.username,
       role: user.role,
       activity: "REGISTER",
-      description: `Registrasi akun baru "${user.username}" dengan role ${user.role}`,
+      description: `Registrasi akun baru "${user.username}" dengan role Karyawan (USER)`,
       status: "SUCCESS",
     });
 
-    req.login(user, (err) => {
-      if (err) return next(err);
-      req.session.lastActivity = Date.now();
-      res.status(201).json(user);
+    req.session.regenerate((regenErr) => {
+      if (regenErr) return next(regenErr);
+      req.login(user, (err) => {
+        if (err) return next(err);
+        req.session.lastActivity = Date.now();
+        res.status(201).json(sanitizeUser(user));
+      });
     });
   });
 
-  app.post("/api/login", (req, res, next) => {
+  // Login with brute-force lockout (3 failed attempts -> 15 min lock) & session regeneration
+  app.post("/api/login", authRateLimiter, (req, res, next) => {
     passport.authenticate(
       "local",
-      async (err: any, user: SelectUser | false) => {
+      async (
+        err: any,
+        user: SelectUser | false,
+        info?: { message?: string },
+      ) => {
         if (err) return next(err);
+
+        const attemptedUsername =
+          typeof req.body?.username === "string" && req.body.username.trim()
+            ? req.body.username.trim()
+            : "unknown";
+
         if (!user) {
-          const attemptedUsername =
-            typeof req.body?.username === "string" && req.body.username.trim()
-              ? req.body.username.trim()
-              : "unknown";
           const existing =
             attemptedUsername !== "unknown"
               ? await storage.getUserByUsername(attemptedUsername)
               : undefined;
+
+          // Case 1: Account already locked
+          if (
+            info?.message === "ACCOUNT_LOCKED" &&
+            existing?.lockedUntil &&
+            new Date(existing.lockedUntil) > new Date()
+          ) {
+            const remainingMins = Math.max(
+              1,
+              Math.ceil(
+                (new Date(existing.lockedUntil).getTime() - Date.now()) / 60000,
+              ),
+            );
+            await logActivity({
+              userId: existing.id,
+              username: existing.username,
+              role: existing.role,
+              activity: "LOGIN_FAILED",
+              description: `Percobaan login ditolak: akun "${existing.username}" sedang terkunci (${remainingMins} menit tersisa)`,
+              status: "FAILED",
+            });
+            return res.status(423).json({
+              message: `Akun terkunci sementara karena terlalu banyak percobaan gagal. Coba lagi dalam ${remainingMins} menit.`,
+            });
+          }
+
+          // Case 2: Wrong password for existing user -> increment counter & lock on 3rd failure
+          if (existing && info?.message === "INVALID_PASSWORD") {
+            // If previous lockout already expired, start fresh from 1
+            const baseAttempts =
+              existing.lockedUntil && new Date(existing.lockedUntil) <= new Date()
+                ? 0
+                : existing.failedLoginAttempts;
+            const nextAttempts = baseAttempts + 1;
+
+            if (nextAttempts >= MAX_FAILED_LOGIN_ATTEMPTS) {
+              const lockUntil = new Date(Date.now() + ACCOUNT_LOCK_DURATION_MS);
+              await storage.updateUserLoginAttempts(
+                existing.id,
+                nextAttempts,
+                lockUntil,
+              );
+              await logActivity({
+                userId: existing.id,
+                username: existing.username,
+                role: existing.role,
+                activity: "ACCOUNT_LOCKED",
+                description: `Akun "${existing.username}" dikunci sementara selama 15 menit setelah ${MAX_FAILED_LOGIN_ATTEMPTS} kali percobaan password salah`,
+                status: "FAILED",
+              });
+              return res.status(423).json({
+                message:
+                  "Akun dikunci sementara selama 15 menit karena 3 kali percobaan login gagal.",
+              });
+            }
+
+            await storage.updateUserLoginAttempts(existing.id, nextAttempts, null);
+          }
+
           await logActivity({
             userId: existing?.id ?? null,
             username: attemptedUsername,
@@ -199,21 +355,37 @@ export function setupAuth(app: Express) {
             description: `Percobaan login gagal untuk username "${attemptedUsername}" (username atau password salah)`,
             status: "FAILED",
           });
-          return res.status(401).send("Username atau password salah");
+          return res.status(401).json({
+            message: "Username atau password salah",
+          });
         }
 
-        req.login(user, async (loginErr) => {
-          if (loginErr) return next(loginErr);
-          req.session.lastActivity = Date.now();
-          await logActivity({
-            userId: user.id,
-            username: user.username,
-            role: user.role,
-            activity: "LOGIN",
-            description: `Pengguna "${user.username}" berhasil login ke sistem`,
-            status: "SUCCESS",
+        // Successful login: reset failed attempts & regenerate session ID to prevent Session Fixation
+        if (user.failedLoginAttempts > 0 || user.lockedUntil) {
+          await storage.updateUserLoginAttempts(user.id, 0, null);
+        }
+
+        req.session.regenerate((regenErr) => {
+          if (regenErr) return next(regenErr);
+          req.login(user, async (loginErr) => {
+            if (loginErr) return next(loginErr);
+            req.session.lastActivity = Date.now();
+            await logActivity({
+              userId: user.id,
+              username: user.username,
+              role: user.role,
+              activity: "LOGIN",
+              description: `Pengguna "${user.username}" berhasil login ke sistem`,
+              status: "SUCCESS",
+            });
+            res.status(200).json(
+              sanitizeUser({
+                ...user,
+                failedLoginAttempts: 0,
+                lockedUntil: null,
+              }),
+            );
           });
-          res.status(200).json(user);
         });
       },
     )(req, res, next);
@@ -262,7 +434,7 @@ export function setupAuth(app: Express) {
   });
 
   app.get("/api/user", (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    res.json(req.user);
+    if (!req.isAuthenticated() || !req.user) return res.sendStatus(401);
+    res.json(sanitizeUser(req.user));
   });
 }

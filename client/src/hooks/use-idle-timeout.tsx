@@ -1,13 +1,13 @@
 import { useEffect, useRef, useCallback } from "react";
 import { useLocation } from "wouter";
 import { queryClient } from "@/lib/queryClient";
-import type { User } from "@shared/schema";
+import type { SafeUser } from "@shared/schema";
 
 export const IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes (300 seconds)
 export const SESSION_TIMEOUT_NOTICE_KEY = "atk_session_timeout_notice";
 const HEARTBEAT_THROTTLE_MS = 30 * 1000; // sync backend at most once per 30s
 
-export function useIdleTimeout(user: User | null) {
+export function useIdleTimeout(user: SafeUser | null) {
   const [location, setLocation] = useLocation();
   const timerRef = useRef<number | null>(null);
   const lastActivityRef = useRef<number>(Date.now());
